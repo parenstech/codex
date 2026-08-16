@@ -157,6 +157,14 @@ impl ThreadState {
 
     pub(crate) fn track_current_turn_event(&mut self, event_turn_id: &str, event: &EventMsg) {
         if let EventMsg::TurnStarted(payload) = event {
+            if self
+                .current_turn_history
+                .active_turn_id_if_explicit()
+                .as_deref()
+                != Some(payload.turn_id.as_str())
+            {
+                self.turn_summary = TurnSummary::default();
+            }
             self.turn_summary.started_at = payload.started_at;
         }
         if let EventMsg::ItemCompleted(payload) = event

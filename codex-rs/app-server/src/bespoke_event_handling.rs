@@ -3671,6 +3671,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prestart_error_does_not_fail_a_distinct_retry_turn() -> Result<()> {
+        let conversation_id = ThreadId::new();
+        let failed_admission_id = "failed-admission";
+        let retry_turn_id = "retry-turn".to_string();
+        let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let outgoing = Arc::new(OutgoingMessageSender::new(
+            tx,
+            codex_analytics::AnalyticsEventsClient::disabled(),
+        ));
+        let outgoing = ThreadScopedOutgoingMessageSender::new(
+            outgoing,
+            vec![ConnectionId(1)],
+            conversation_id,
+        );
+        let thread_state = new_thread_state();
+
+        handle_error_notification(
+            conversation_id,
+            failed_admission_id,
+            TurnError {
+                message: "managed account admission failed".to_string(),
+                codex_error_info: Some(V2CodexErrorInfo::BadRequest),
+                additional_details: None,
+            },
+            &outgoing,
+            &thread_state,
+        )
+        .await;
+
+        {
+            let mut state = thread_state.lock().await;
+            assert!(state.turn_summary.last_error.is_some());
+            state
+                .turn_summary
+                .command_execution_started
+                .insert("stale-command".to_string());
+            state.turn_summary.last_agent_message = Some(ThreadItem::AgentMessage {
+                id: "stale-message".to_string(),
+                text: "stale response".to_string(),
+                phase: None,
+                memory_citation: None,
+            });
+        }
+        let notification = recv_broadcast_notification(&mut rx).await?;
+        assert!(matches!(notification, ServerNotification::Error(_)));
+        assert!(
+            rx.try_recv().is_err(),
+            "pre-start admission errors must not synthesize turn completion"
+        );
+
+        let completion = turn_complete_event(&retry_turn_id);
+        {
+            let mut state = thread_state.lock().await;
+            state.track_current_turn_event(
+                &retry_turn_id,
+                &EventMsg::TurnStarted(codex_protocol::protocol::TurnStartedEvent {
+                    turn_id: retry_turn_id.clone(),
+                    trace_id: None,
+                    started_at: Some(42),
+                    model_context_window: None,
+                    collaboration_mode_kind: Default::default(),
+                }),
+            );
+            assert_eq!(state.turn_summary.started_at, Some(42));
+            assert!(state.turn_summary.command_execution_started.is_empty());
+            assert_eq!(state.turn_summary.last_error, None);
+            assert_eq!(state.turn_summary.last_agent_message, None);
+            state.track_current_turn_event(
+                &retry_turn_id,
+                &EventMsg::TurnComplete(completion.clone()),
+            );
+        }
+        handle_turn_complete(
+            conversation_id,
+            retry_turn_id.clone(),
+            completion,
+            &outgoing,
+            &thread_state,
+        )
+        .await;
+
+        let notification = recv_broadcast_notification(&mut rx).await?;
+        let ServerNotification::TurnCompleted(notification) = notification else {
+            bail!("unexpected message: {notification:?}");
+        };
+        assert_eq!(notification.turn.id, retry_turn_id);
+        assert_eq!(notification.turn.status, TurnStatus::Completed);
+        assert_eq!(notification.turn.error, None);
+        assert!(notification.turn.items.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_turn_started_does_not_clear_the_current_turn_error() -> Result<()> {
+        let conversation_id = ThreadId::new();
+        let turn_id = "current-turn".to_string();
+        let thread_state = new_thread_state();
+        let turn_started = EventMsg::TurnStarted(codex_protocol::protocol::TurnStartedEvent {
+            turn_id: turn_id.clone(),
+            trace_id: None,
+            started_at: Some(42),
+            model_context_window: None,
+            collaboration_mode_kind: Default::default(),
+        });
+        {
+            let mut state = thread_state.lock().await;
+            state.track_current_turn_event(&turn_id, &turn_started);
+        }
+        handle_error(
+            conversation_id,
+            TurnError {
+                message: "current turn failed".to_string(),
+                codex_error_info: Some(V2CodexErrorInfo::Other),
+                additional_details: None,
+            },
+            &thread_state,
+        )
+        .await;
+        {
+            let mut state = thread_state.lock().await;
+            state.track_current_turn_event(&turn_id, &turn_started);
+            state.track_current_turn_event(
+                &turn_id,
+                &EventMsg::TurnComplete(turn_complete_event(&turn_id)),
+            );
+        }
+
+        let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let outgoing = Arc::new(OutgoingMessageSender::new(
+            tx,
+            codex_analytics::AnalyticsEventsClient::disabled(),
+        ));
+        let outgoing = ThreadScopedOutgoingMessageSender::new(
+            outgoing,
+            vec![ConnectionId(1)],
+            conversation_id,
+        );
+        handle_turn_complete(
+            conversation_id,
+            turn_id.clone(),
+            turn_complete_event(&turn_id),
+            &outgoing,
+            &thread_state,
+        )
+        .await;
+
+        let notification = recv_broadcast_notification(&mut rx).await?;
+        let ServerNotification::TurnCompleted(notification) = notification else {
+            bail!("unexpected message: {notification:?}");
+        };
+        assert_eq!(notification.turn.status, TurnStatus::Failed);
+        assert_eq!(
+            notification.turn.error,
+            Some(TurnError {
+                message: "current turn failed".to_string(),
+                codex_error_info: Some(V2CodexErrorInfo::Other),
+                additional_details: None,
+            })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_handle_turn_interrupted_emits_interrupted_without_error() -> Result<()> {
         let conversation_id = ThreadId::new();
         let event_turn_id = "interrupt1".to_string();
