@@ -4434,6 +4434,7 @@ async fn build_agent_spawn_config_uses_turn_context_values() {
     let base_instructions = BaseInstructions {
         text: "base".to_string(),
     };
+    turn.base_instructions_is_model_derived = false;
     turn.developer_instructions = Some("dev".to_string());
     let mut config = (*turn.config).clone();
     config.compact_prompt = Some("compact".to_string());
@@ -4497,6 +4498,18 @@ async fn build_agent_spawn_config_uses_turn_context_values() {
         .set_permission_profile(turn.permission_profile())
         .expect("permission profile set");
     assert_eq!(config, expected);
+}
+
+#[tokio::test]
+async fn build_agent_spawn_config_defers_model_derived_base_instructions() {
+    let (_session, turn) = make_session_and_context().await;
+    assert!(turn.base_instructions_is_model_derived);
+
+    let config =
+        build_agent_spawn_config(&turn.base_instructions, &turn, turn.environments.primary())
+            .expect("spawn config");
+
+    assert_eq!(config.base_instructions, None);
 }
 
 #[tokio::test]

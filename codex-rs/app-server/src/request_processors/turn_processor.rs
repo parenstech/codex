@@ -575,7 +575,10 @@ impl TurnRequestProcessor {
                 error
             })?;
 
-        if turn_has_input {
+        if should_start_memories_startup_task(
+            turn_has_input,
+            codex_core::turn_auth::managed_turn_auth_configured(),
+        ) {
             let config_snapshot = thread.config_snapshot().await;
             let parent_permission_profile =
                 parent_permission_profile_override.unwrap_or(config_snapshot.permission_profile);
@@ -1501,6 +1504,10 @@ impl TurnRequestProcessor {
     }
 }
 
+const fn should_start_memories_startup_task(turn_has_input: bool, managed_turn_auth: bool) -> bool {
+    turn_has_input && !managed_turn_auth
+}
+
 fn xcode_26_4_mcp_elicitations_auto_deny(
     client_name: Option<&str>,
     client_version: Option<&str>,
@@ -1510,4 +1517,16 @@ fn xcode_26_4_mcp_elicitations_auto_deny(
     // TODO: Remove this compatibility hack once Xcode 26.4 ages out.
     client_name == Some("Xcode")
         && client_version.is_some_and(|version| version.starts_with("26.4"))
+}
+
+#[cfg(test)]
+mod managed_memories_startup_tests {
+    use super::should_start_memories_startup_task;
+
+    #[test]
+    fn managed_turn_submission_never_starts_detached_memories_work() {
+        assert!(!should_start_memories_startup_task(true, true));
+        assert!(should_start_memories_startup_task(true, false));
+        assert!(!should_start_memories_startup_task(false, false));
+    }
 }

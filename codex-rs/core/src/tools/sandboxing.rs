@@ -31,6 +31,7 @@ use codex_utils_path_uri::PathUri;
 use futures::Future;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +39,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct ApprovalStore {
     // Store serialized keys for generic caching across requests.
     map: HashMap<String, ReviewDecision>,
+    account_scoped_keys: HashSet<String>,
 }
 
 impl ApprovalStore {
@@ -54,7 +56,24 @@ impl ApprovalStore {
         K: Serialize,
     {
         if let Ok(s) = serde_json::to_string(&key) {
+            self.account_scoped_keys.remove(&s);
             self.map.insert(s, value);
+        }
+    }
+
+    pub(crate) fn put_account_scoped<K>(&mut self, key: K, value: ReviewDecision)
+    where
+        K: Serialize,
+    {
+        if let Ok(s) = serde_json::to_string(&key) {
+            self.account_scoped_keys.insert(s.clone());
+            self.map.insert(s, value);
+        }
+    }
+
+    pub(crate) fn clear_account_scoped(&mut self) {
+        for key in self.account_scoped_keys.drain() {
+            self.map.remove(&key);
         }
     }
 }

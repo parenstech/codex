@@ -993,6 +993,643 @@ async fn unauthorized_recovery_reports_mode_and_step_names() {
 
 #[tokio::test]
 #[serial(codex_auth_env)]
+async fn auth_manager_switches_personal_credential_home_atomically() {
+    let primary_home = tempdir().unwrap();
+    let secondary_home = tempdir().unwrap();
+    let _access_token_guard = remove_access_token_env_var();
+    write_switch_auth_file(primary_home.path(), "pro", "account-primary").unwrap();
+    write_switch_auth_file(secondary_home.path(), "plus", "account-secondary").unwrap();
+
+    let manager = AuthManager::shared(
+        primary_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*forced_chatgpt_workspace_id*/ None,
+        /*chatgpt_base_url*/ None,
+        AuthKeyringBackendKind::Direct,
+        crate::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    assert_eq!(manager.auth_home(), primary_home.path());
+    assert_eq!(
+        manager.auth_cached().and_then(|auth| auth.get_account_id()),
+        Some("account-primary".to_string())
+    );
+
+    let initial_revision = *manager.auth_change_receiver().borrow();
+    let initial_identity_revision = *manager.auth_identity_change_receiver().borrow();
+    let epoch_write = manager.acquire_auth_epoch_write().await;
+    let switched = manager
+        .switch_auth_home(&epoch_write, secondary_home.path(), "account-secondary")
+        .await
+        .expect("personal account switch should succeed");
+    assert!(switched.changed);
+    let epoch_read = tokio::sync::OwnedRwLockWriteGuard::downgrade(epoch_write);
+
+    assert_eq!(manager.auth_home(), secondary_home.path());
+    assert_eq!(
+        manager.auth_cached().and_then(|auth| auth.get_account_id()),
+        Some("account-secondary".to_string())
+    );
+    assert_eq!(
+        *manager.auth_change_receiver().borrow(),
+        initial_revision + 1
+    );
+    assert_eq!(
+        *manager.auth_identity_change_receiver().borrow(),
+        initial_identity_revision + 1
+    );
+    drop(epoch_read);
+
+    let epoch_write = manager.acquire_auth_epoch_write().await;
+    let unchanged = manager
+        .switch_auth_home(&epoch_write, secondary_home.path(), "account-secondary")
+        .await
+        .expect("selecting the current account should succeed");
+    assert!(!unchanged.changed);
+    drop(epoch_write);
+    assert_eq!(
+        *manager.auth_change_receiver().borrow(),
+        initial_revision + 1
+    );
+    assert_eq!(
+        *manager.auth_identity_change_receiver().borrow(),
+        initial_identity_revision + 1
+    );
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn same_home_switch_reloads_rotated_credentials_without_rebinding_identity() {
+    let auth_home = tempdir().unwrap();
+    let _access_token_guard = remove_access_token_env_var();
+    write_switch_auth_file(auth_home.path(), "pro", "account-primary").unwrap();
+
+    let manager = AuthManager::shared(
+        auth_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*forced_chatgpt_workspace_id*/ None,
+        /*chatgpt_base_url*/ None,
+        AuthKeyringBackendKind::Direct,
+        crate::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    let initial_auth_revision = *manager.auth_change_receiver().borrow();
+    let initial_identity_revision = *manager.auth_identity_change_receiver().borrow();
+
+    let auth_path = get_auth_file(auth_home.path());
+    let mut auth: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&auth_path).unwrap()).unwrap();
+    auth["tokens"]["access_token"] = json!("rotated-access-token");
+    auth["tokens"]["refresh_token"] = json!("rotated-refresh-token");
+    std::fs::write(&auth_path, serde_json::to_vec_pretty(&auth).unwrap()).unwrap();
+
+    let epoch_write = manager.acquire_auth_epoch_write().await;
+    let switched = manager
+        .switch_auth_home(&epoch_write, auth_home.path(), "account-primary")
+        .await
+        .expect("same-home credential reload should succeed");
+    assert!(
+        !switched.changed,
+        "token rotation must not require state rebind"
+    );
+    drop(epoch_write);
+
+    assert_eq!(
+        manager.auth_cached().unwrap().get_token().unwrap(),
+        "rotated-access-token"
+    );
+    assert_eq!(
+        *manager.auth_change_receiver().borrow(),
+        initial_auth_revision + 1,
+        "token rotation must invalidate credential-bound transports"
+    );
+    assert_eq!(
+        *manager.auth_identity_change_receiver().borrow(),
+        initial_identity_revision,
+        "same-account token rotation must preserve the identity epoch"
+    );
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn auth_home_switch_ignores_external_token_mirror() {
+    let primary_home = tempdir().unwrap();
+    let secondary_home = tempdir().unwrap();
+    let _access_token_guard = remove_access_token_env_var();
+    write_switch_auth_file(primary_home.path(), "pro", "account-primary").unwrap();
+    write_switch_auth_file(secondary_home.path(), "plus", "account-secondary").unwrap();
+    login_with_chatgpt_auth_tokens(
+        secondary_home.path(),
+        "e30.e30.c2ln",
+        "account-external-mirror",
+        Some("plus"),
+    )
+    .unwrap();
+
+    let manager = AuthManager::shared(
+        primary_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*forced_chatgpt_workspace_id*/ None,
+        /*chatgpt_base_url*/ None,
+        AuthKeyringBackendKind::Direct,
+        crate::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    let epoch_write = manager.acquire_auth_epoch_write().await;
+    manager
+        .switch_auth_home(&epoch_write, secondary_home.path(), "account-secondary")
+        .await
+        .expect("switch should use persisted auth rather than the external mirror");
+
+    assert_eq!(
+        manager.auth_cached().and_then(|auth| auth.get_account_id()),
+        Some("account-secondary".to_string())
+    );
+    drop(epoch_write);
+    assert!(!manager.reload().await);
+    assert_eq!(
+        manager.auth_cached().and_then(|auth| auth.get_account_id()),
+        Some("account-secondary".to_string()),
+        "subsequent reloads must remain bound to the selected durable store"
+    );
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn auth_manager_rejects_invalid_switch_without_mutating_current_auth() {
+    let primary_home = tempdir().unwrap();
+    let candidate_home = tempdir().unwrap();
+    let workspace_home = tempdir().unwrap();
+    let unknown_plan_home = tempdir().unwrap();
+    let _access_token_guard = remove_access_token_env_var();
+    write_switch_auth_file(primary_home.path(), "pro", "account-primary").unwrap();
+    write_switch_auth_file(candidate_home.path(), "plus", "account-candidate").unwrap();
+    write_switch_auth_file(workspace_home.path(), "business", "account-workspace").unwrap();
+    write_switch_auth_file(
+        unknown_plan_home.path(),
+        "mystery-tier",
+        "account-unknown-plan",
+    )
+    .unwrap();
+
+    let manager = AuthManager::shared(
+        primary_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*forced_chatgpt_workspace_id*/ None,
+        /*chatgpt_base_url*/ None,
+        AuthKeyringBackendKind::Direct,
+        crate::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    let initial_revision = *manager.auth_change_receiver().borrow();
+
+    let epoch_write = manager.acquire_auth_epoch_write().await;
+    let mismatch = manager
+        .switch_auth_home(&epoch_write, candidate_home.path(), "different-account")
+        .await;
+    assert!(matches!(
+        mismatch,
+        Err(AuthHomeSwitchError::AccountMismatch)
+    ));
+    drop(epoch_write);
+
+    let epoch_write = manager.acquire_auth_epoch_write().await;
+    let unknown_plan = manager
+        .switch_auth_home(
+            &epoch_write,
+            unknown_plan_home.path(),
+            "account-unknown-plan",
+        )
+        .await;
+    assert!(matches!(
+        unknown_plan,
+        Err(AuthHomeSwitchError::UnknownPlan)
+    ));
+    drop(epoch_write);
+
+    let epoch_write = manager.acquire_auth_epoch_write().await;
+    let workspace = manager
+        .switch_auth_home(&epoch_write, workspace_home.path(), "account-workspace")
+        .await;
+    assert!(matches!(
+        workspace,
+        Err(AuthHomeSwitchError::WorkspaceAccount)
+    ));
+    drop(epoch_write);
+
+    assert_eq!(manager.auth_home(), primary_home.path());
+    assert_eq!(
+        manager.auth_cached().and_then(|auth| auth.get_account_id()),
+        Some("account-primary".to_string())
+    );
+    assert_eq!(*manager.auth_change_receiver().borrow(), initial_revision);
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn refreshed_tokens_are_persisted_to_the_selected_auth_home() {
+    let primary_home = tempdir().unwrap();
+    let secondary_home = tempdir().unwrap();
+    let _access_token_guard = remove_access_token_env_var();
+    write_switch_auth_file(primary_home.path(), "pro", "account-primary").unwrap();
+    write_switch_auth_file(secondary_home.path(), "plus", "account-secondary").unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .and(body_partial_json(json!({
+            "grant_type": "refresh_token",
+            "refresh_token": "test-refresh-token"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "secondary-refreshed-access",
+            "refresh_token": "secondary-refreshed-refresh"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let _refresh_url_guard = EnvVarGuard::set(
+        REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR,
+        &format!("{}/oauth/token", server.uri()),
+    );
+
+    let manager = AuthManager::shared(
+        primary_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*forced_chatgpt_workspace_id*/ None,
+        /*chatgpt_base_url*/ None,
+        AuthKeyringBackendKind::Direct,
+        crate::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    let epoch_write = manager.acquire_auth_epoch_write().await;
+    manager
+        .switch_auth_home(&epoch_write, secondary_home.path(), "account-secondary")
+        .await
+        .unwrap();
+    let epoch_read = tokio::sync::OwnedRwLockWriteGuard::downgrade(epoch_write);
+    let identity_revision = *manager.auth_identity_change_receiver().borrow();
+    manager
+        .refresh_token_from_authority()
+        .await
+        .expect("selected account should refresh");
+    assert_eq!(
+        *manager.auth_identity_change_receiver().borrow(),
+        identity_revision,
+        "same-account token refresh must not end the admitted auth epoch"
+    );
+    drop(epoch_read);
+
+    let primary = load_auth_dot_json(
+        primary_home.path(),
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::Direct,
+    )
+    .unwrap()
+    .unwrap();
+    let secondary = load_auth_dot_json(
+        secondary_home.path(),
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::Direct,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        primary.tokens.unwrap().access_token,
+        "test-access-token",
+        "the session home credentials must remain untouched"
+    );
+    assert_eq!(
+        secondary.tokens.unwrap().access_token,
+        "secondary-refreshed-access"
+    );
+    assert!(
+        manager.logout().await.unwrap(),
+        "logout should remove the selected account credentials"
+    );
+    assert!(primary_home.path().join("auth.json").exists());
+    assert!(!secondary_home.path().join("auth.json").exists());
+    server.verify().await;
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn stale_refresh_response_does_not_overwrite_cross_process_rotation() {
+    let auth_home = tempdir().unwrap();
+    let _access_token_guard = remove_access_token_env_var();
+    write_switch_auth_file(auth_home.path(), "pro", "account-primary").unwrap();
+
+    let (refresh_url, request_started, release_response, server_thread) = blocking_refresh_server(
+        200,
+        json!({
+            "access_token": "stale-response-access",
+            "refresh_token": "stale-response-refresh"
+        }),
+    );
+    let _refresh_url_guard = EnvVarGuard::set(REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR, &refresh_url);
+
+    let manager = AuthManager::shared(
+        auth_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*forced_chatgpt_workspace_id*/ None,
+        /*chatgpt_base_url*/ None,
+        AuthKeyringBackendKind::Direct,
+        crate::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    let refresh_manager = Arc::clone(&manager);
+    let refresh = tokio::spawn(async move { refresh_manager.refresh_token_from_authority().await });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), request_started)
+        .await
+        .expect("refresh request should reach the authority")
+        .expect("refresh server should report the request");
+    rotate_auth_tokens(auth_home.path(), "newer-disk-access", "newer-disk-refresh").unwrap();
+    release_response
+        .send(())
+        .expect("refresh response should still be waiting");
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), refresh)
+        .await
+        .expect("refresh should finish")
+        .unwrap()
+        .expect("a newer same-account rotation should satisfy refresh");
+
+    let stored = load_auth_dot_json(
+        auth_home.path(),
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::Direct,
+    )
+    .unwrap()
+    .unwrap();
+    let stored_tokens = stored.tokens.unwrap();
+    assert_eq!(stored_tokens.access_token, "newer-disk-access");
+    assert_eq!(stored_tokens.refresh_token, "newer-disk-refresh");
+    let cached_tokens = manager.auth_cached().unwrap().get_token_data().unwrap();
+    assert_eq!(cached_tokens.access_token, "newer-disk-access");
+    assert_eq!(cached_tokens.refresh_token, "newer-disk-refresh");
+    server_thread.join().expect("refresh server should finish");
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn stale_refresh_failure_recovers_from_cross_process_rotation() {
+    let auth_home = tempdir().unwrap();
+    let _access_token_guard = remove_access_token_env_var();
+    write_switch_auth_file(auth_home.path(), "pro", "account-primary").unwrap();
+
+    let (refresh_url, request_started, release_response, server_thread) = blocking_refresh_server(
+        400,
+        json!({
+            "error": { "code": "refresh_token_reused" }
+        }),
+    );
+    let _refresh_url_guard = EnvVarGuard::set(REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR, &refresh_url);
+
+    let manager = AuthManager::shared(
+        auth_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*forced_chatgpt_workspace_id*/ None,
+        /*chatgpt_base_url*/ None,
+        AuthKeyringBackendKind::Direct,
+        crate::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    let refresh_manager = Arc::clone(&manager);
+    let refresh = tokio::spawn(async move { refresh_manager.refresh_token_from_authority().await });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), request_started)
+        .await
+        .expect("refresh request should reach the authority")
+        .expect("refresh server should report the request");
+    rotate_auth_tokens(auth_home.path(), "newer-disk-access", "newer-disk-refresh").unwrap();
+    release_response
+        .send(())
+        .expect("refresh response should still be waiting");
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), refresh)
+        .await
+        .expect("refresh should finish")
+        .unwrap()
+        .expect("a stale authority failure must not poison newer credentials");
+    assert_eq!(
+        manager.auth_cached().unwrap().get_token().unwrap(),
+        "newer-disk-access"
+    );
+    server_thread.join().expect("refresh server should finish");
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn metadata_only_rotation_does_not_mask_refresh_failure() {
+    let auth_home = tempdir().unwrap();
+    let _access_token_guard = remove_access_token_env_var();
+    write_switch_auth_file(auth_home.path(), "pro", "account-primary").unwrap();
+
+    let (refresh_url, request_started, release_response, server_thread) = blocking_refresh_server(
+        400,
+        json!({
+            "error": { "code": "refresh_token_reused" }
+        }),
+    );
+    let _refresh_url_guard = EnvVarGuard::set(REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR, &refresh_url);
+
+    let manager = AuthManager::shared(
+        auth_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*forced_chatgpt_workspace_id*/ None,
+        /*chatgpt_base_url*/ None,
+        AuthKeyringBackendKind::Direct,
+        crate::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    let refresh_manager = Arc::clone(&manager);
+    let refresh = tokio::spawn(async move { refresh_manager.refresh_token_from_authority().await });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), request_started)
+        .await
+        .expect("refresh request should reach the authority")
+        .expect("refresh server should report the request");
+    let mut auth = load_auth_dot_json(
+        auth_home.path(),
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::Direct,
+    )
+    .unwrap()
+    .unwrap();
+    auth.agent_identity = Some(AgentIdentityStorage::Record(agent_identity_record(
+        "account-primary",
+    )));
+    save_auth(
+        auth_home.path(),
+        &auth,
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::Direct,
+    )
+    .unwrap();
+    release_response
+        .send(())
+        .expect("refresh response should still be waiting");
+
+    let error = tokio::time::timeout(std::time::Duration::from_secs(3), refresh)
+        .await
+        .expect("refresh should finish")
+        .unwrap()
+        .expect_err("metadata alone must not satisfy a failed token refresh");
+    assert!(matches!(error, RefreshTokenError::Permanent(_)));
+    assert_eq!(
+        manager.auth_cached().unwrap().get_token().unwrap(),
+        "test-access-token"
+    );
+    server_thread.join().expect("refresh server should finish");
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn reload_preserves_cached_auth_on_storage_failure() {
+    let auth_home = tempdir().unwrap();
+    let _access_token_guard = remove_access_token_env_var();
+    write_switch_auth_file(auth_home.path(), "pro", "account-primary").unwrap();
+    let manager = AuthManager::shared(
+        auth_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*forced_chatgpt_workspace_id*/ None,
+        /*chatgpt_base_url*/ None,
+        AuthKeyringBackendKind::Direct,
+        crate::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    let cached_before = manager.auth_cached().unwrap();
+
+    let auth_path = get_auth_file(auth_home.path());
+    std::fs::remove_file(&auth_path).unwrap();
+    std::fs::create_dir(&auth_path).unwrap();
+
+    assert!(!manager.reload().await);
+    assert!(AuthManager::auths_equal_for_refresh(
+        Some(&cached_before),
+        manager.auth_cached().as_ref()
+    ));
+}
+
+#[test]
+fn auth_home_lock_serializes_cooperating_writers() {
+    let auth_home = tempdir().unwrap();
+    write_switch_auth_file(auth_home.path(), "pro", "account-primary").unwrap();
+    let mut updated = load_auth_dot_json(
+        auth_home.path(),
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::Direct,
+    )
+    .unwrap()
+    .unwrap();
+    updated.tokens.as_mut().unwrap().access_token = "serialized-access".to_string();
+
+    let held_lock = lock_auth_home(auth_home.path()).unwrap();
+    let writer_home = auth_home.path().to_path_buf();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let result = save_auth(
+            &writer_home,
+            &updated,
+            AuthCredentialsStoreMode::File,
+            AuthKeyringBackendKind::Direct,
+        );
+        finished_tx.send(result).unwrap();
+    });
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
+    assert!(
+        finished_rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err(),
+        "a cooperating writer must wait for the per-home lock"
+    );
+
+    drop(held_lock);
+    finished_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("writer should finish after lock release")
+        .unwrap();
+    writer.join().unwrap();
+    assert_eq!(
+        load_auth_dot_json(
+            auth_home.path(),
+            AuthCredentialsStoreMode::File,
+            AuthKeyringBackendKind::Direct,
+        )
+        .unwrap()
+        .unwrap()
+        .tokens
+        .unwrap()
+        .access_token,
+        "serialized-access"
+    );
+}
+
+#[tokio::test]
+async fn auth_epoch_writer_waits_for_active_turn_readers() {
+    let manager = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("sk-test"));
+    let active_turn = manager.acquire_auth_epoch_read().await;
+    let waiting_manager = Arc::clone(&manager);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let mut writer = tokio::spawn(async move {
+        started_tx.send(()).unwrap();
+        waiting_manager.acquire_auth_epoch_write().await
+    });
+    started_rx.await.unwrap();
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut writer)
+            .await
+            .is_err(),
+        "an account switch must wait for the active turn lease"
+    );
+    drop(active_turn);
+    let write_lease = tokio::time::timeout(Duration::from_secs(1), writer)
+        .await
+        .expect("writer should proceed after the turn ends")
+        .unwrap();
+    drop(write_lease);
+}
+
+#[tokio::test]
+async fn auth_epoch_share_recovers_a_poisoned_registry() {
+    let manager = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("test-key"));
+    let poison_manager = Arc::clone(&manager);
+    assert!(
+        std::thread::spawn(move || {
+            let _guard = poison_manager.active_auth_epoch_read.lock().unwrap();
+            panic!("poison active auth epoch registry");
+        })
+        .join()
+        .is_err()
+    );
+
+    let writer = manager.acquire_auth_epoch_write().await;
+    let reader = tokio::sync::OwnedRwLockWriteGuard::downgrade(writer);
+    let root_lease = manager.publish_auth_epoch_read(reader);
+    let child_lease = manager
+        .try_share_auth_epoch_read()
+        .expect("a poisoned registry must still publish the active root lease");
+    drop(child_lease);
+    drop(root_lease);
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
 async fn refresh_failure_is_scoped_to_the_matching_auth_snapshot() {
     let codex_home = tempdir().unwrap();
     let _access_token_guard = remove_access_token_env_var();
@@ -1141,6 +1778,286 @@ impl ExternalAuth for StaticExternalAuth {
     fn refresh(&self, _context: ExternalAuthRefreshContext) -> ExternalAuthFuture<'_, CodexAuth> {
         Box::pin(async { Ok(self.0.clone()) })
     }
+}
+
+struct CountingExternalAuth {
+    auth: CodexAuth,
+    calls: Arc<AtomicUsize>,
+}
+
+impl ExternalAuth for CountingExternalAuth {
+    fn resolve(&self) -> ExternalAuthFuture<'_, CodexAuth> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(self.auth.clone()) })
+    }
+
+    fn refresh(&self, _context: ExternalAuthRefreshContext) -> ExternalAuthFuture<'_, CodexAuth> {
+        self.resolve()
+    }
+}
+
+#[tokio::test]
+async fn managed_auth_quarantine_clears_cache_and_suppresses_future_resolution() {
+    let manager = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("launch-token"));
+    let calls = Arc::new(AtomicUsize::new(0));
+    manager
+        .set_external_auth(Arc::new(CountingExternalAuth {
+            auth: CodexAuth::from_api_key("external-token"),
+            calls: Arc::clone(&calls),
+        }))
+        .await
+        .expect("install counting external auth");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let epoch = manager.acquire_auth_epoch_write().await;
+    manager.quarantine_managed_auth(&epoch);
+    drop(epoch);
+
+    assert!(manager.auth_cached().is_none());
+    assert!(manager.auth().await.is_none());
+    assert!(!manager.reload().await);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "quarantined auth must not invoke an external provider"
+    );
+    assert!(
+        manager
+            .set_external_auth(Arc::new(CountingExternalAuth {
+                auth: CodexAuth::from_api_key("replacement-token"),
+                calls: Arc::clone(&calls),
+            }))
+            .await
+            .is_err(),
+        "quarantine is one-way for the lifetime of the process"
+    );
+    let epoch = manager.acquire_auth_epoch_write().await;
+    assert!(matches!(
+        manager
+            .switch_auth_home(
+                &epoch,
+                std::path::Path::new("/unreadable-after-quarantine"),
+                "account",
+            )
+            .await,
+        Err(AuthHomeSwitchError::Quarantined)
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+struct ReconstructedExternalChatgptAuth;
+
+impl ExternalAuth for ReconstructedExternalChatgptAuth {
+    fn resolve(&self) -> ExternalAuthFuture<'_, CodexAuth> {
+        Box::pin(async {
+            CodexAuth::from_external_chatgpt_tokens(
+                "e30.e30.c2ln",
+                "account-external",
+                Some("plus"),
+            )
+        })
+    }
+
+    fn refresh(&self, _context: ExternalAuthRefreshContext) -> ExternalAuthFuture<'_, CodexAuth> {
+        self.resolve()
+    }
+}
+
+struct OutOfOrderExternalAuth {
+    calls: AtomicUsize,
+    first_refresh_started: Arc<tokio::sync::Semaphore>,
+    release_first_refresh: Arc<tokio::sync::Semaphore>,
+}
+
+impl ExternalAuth for OutOfOrderExternalAuth {
+    fn resolve(&self) -> ExternalAuthFuture<'_, CodexAuth> {
+        Box::pin(async move {
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(CodexAuth::from_api_key("initial-token")),
+                1 => {
+                    self.first_refresh_started.add_permits(1);
+                    self.release_first_refresh
+                        .acquire()
+                        .await
+                        .map_err(std::io::Error::other)?
+                        .forget();
+                    Ok(CodexAuth::from_api_key("stale-token"))
+                }
+                _ => Ok(CodexAuth::from_api_key("new-token")),
+            }
+        })
+    }
+
+    fn refresh(&self, _context: ExternalAuthRefreshContext) -> ExternalAuthFuture<'_, CodexAuth> {
+        self.resolve()
+    }
+}
+
+#[tokio::test]
+async fn external_auth_resolution_ignores_timestamp_only_churn() {
+    let codex_home = tempdir().expect("tempdir");
+    let manager = AuthManager::new(
+        codex_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::Ephemeral,
+        /*forced_chatgpt_workspace_id*/ None,
+        /*chatgpt_base_url*/ None,
+        AuthKeyringBackendKind::default(),
+        crate::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    manager
+        .set_external_auth(Arc::new(ReconstructedExternalChatgptAuth))
+        .await
+        .expect("external auth should install");
+
+    let revision = *manager.auth_change_receiver().borrow();
+    manager.auth().await.expect("first resolve should succeed");
+    manager.auth().await.expect("second resolve should succeed");
+
+    assert_eq!(
+        *manager.auth_change_receiver().borrow(),
+        revision,
+        "reconstructing identical external tokens must not invalidate transports"
+    );
+}
+
+#[tokio::test]
+async fn out_of_order_external_resolve_cannot_regress_cached_credentials() {
+    let codex_home = tempdir().expect("tempdir");
+    let manager = Arc::new(
+        AuthManager::new(
+            codex_home.path().to_path_buf(),
+            /*enable_codex_api_key_env*/ false,
+            AuthCredentialsStoreMode::Ephemeral,
+            /*forced_chatgpt_workspace_id*/ None,
+            /*chatgpt_base_url*/ None,
+            AuthKeyringBackendKind::default(),
+            crate::test_support::transport_default_auth_route_config(),
+        )
+        .await,
+    );
+    let first_refresh_started = Arc::new(tokio::sync::Semaphore::new(0));
+    let release_first_refresh = Arc::new(tokio::sync::Semaphore::new(0));
+    manager
+        .set_external_auth(Arc::new(OutOfOrderExternalAuth {
+            calls: AtomicUsize::new(0),
+            first_refresh_started: Arc::clone(&first_refresh_started),
+            release_first_refresh: Arc::clone(&release_first_refresh),
+        }))
+        .await
+        .expect("external auth should install");
+
+    let first_manager = Arc::clone(&manager);
+    let first = tokio::spawn(async move { first_manager.auth().await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        first_refresh_started.acquire(),
+    )
+    .await
+    .expect("first external resolution should start")
+    .expect("start semaphore should remain open")
+    .forget();
+
+    let second = manager.auth().await.expect("second resolve should succeed");
+    assert_eq!(second.api_key(), Some("new-token"));
+    release_first_refresh.add_permits(1);
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), first)
+        .await
+        .expect("first external resolution should finish")
+        .unwrap()
+        .expect("first auth should return the current cache");
+    assert_eq!(first.api_key(), Some("new-token"));
+    assert_eq!(
+        manager.auth_cached().unwrap().api_key(),
+        Some("new-token"),
+        "a stale late resolution must not overwrite newer credentials"
+    );
+}
+
+#[tokio::test]
+async fn external_auth_install_failure_leaves_previous_provider_installed() {
+    let codex_home = tempdir().expect("tempdir");
+    let manager = Arc::new(
+        AuthManager::new(
+            codex_home.path().to_path_buf(),
+            /*enable_codex_api_key_env*/ false,
+            AuthCredentialsStoreMode::Ephemeral,
+            /*forced_chatgpt_workspace_id*/ None,
+            /*chatgpt_base_url*/ None,
+            AuthKeyringBackendKind::default(),
+            crate::test_support::transport_default_auth_route_config(),
+        )
+        .await,
+    );
+    manager
+        .set_external_auth(Arc::new(StaticExternalAuth(CodexAuth::from_api_key(
+            "provider-a",
+        ))))
+        .await
+        .expect("initial external auth should install");
+
+    let poison_manager = Arc::clone(&manager);
+    assert!(
+        std::thread::spawn(move || {
+            let _guard = poison_manager.inner.write().unwrap();
+            panic!("poison auth cache for atomicity test");
+        })
+        .join()
+        .is_err()
+    );
+
+    let result = manager
+        .set_external_auth(Arc::new(StaticExternalAuth(CodexAuth::from_api_key(
+            "provider-b",
+        ))))
+        .await;
+    assert!(matches!(result, Err(RefreshTokenError::Transient(_))));
+    let installed = manager
+        .external_auth()
+        .expect("previous provider should remain installed")
+        .resolve()
+        .await
+        .unwrap();
+    assert_eq!(installed.api_key(), Some("provider-a"));
+}
+
+#[tokio::test]
+async fn clear_external_auth_propagates_lock_failure() {
+    let codex_home = tempdir().expect("tempdir");
+    let manager = Arc::new(
+        AuthManager::new(
+            codex_home.path().to_path_buf(),
+            /*enable_codex_api_key_env*/ false,
+            AuthCredentialsStoreMode::Ephemeral,
+            /*forced_chatgpt_workspace_id*/ None,
+            /*chatgpt_base_url*/ None,
+            AuthKeyringBackendKind::default(),
+            crate::test_support::transport_default_auth_route_config(),
+        )
+        .await,
+    );
+    manager
+        .set_external_auth(Arc::new(StaticExternalAuth(CodexAuth::from_api_key(
+            "provider-a",
+        ))))
+        .await
+        .expect("external auth should install");
+
+    let poison_manager = Arc::clone(&manager);
+    assert!(
+        std::thread::spawn(move || {
+            let _guard = poison_manager.external_auth.write().unwrap();
+            panic!("poison external auth lock for propagation test");
+        })
+        .join()
+        .is_err()
+    );
+
+    assert!(matches!(
+        manager.clear_external_auth().await,
+        Err(RefreshTokenError::Transient(_))
+    ));
 }
 
 #[tokio::test]
@@ -1314,6 +2231,100 @@ struct AuthFileParams {
     openai_api_key: Option<String>,
     chatgpt_plan_type: Option<String>,
     chatgpt_account_id: Option<String>,
+}
+
+fn write_switch_auth_file(
+    codex_home: &Path,
+    plan_type: &str,
+    account_id: &str,
+) -> std::io::Result<()> {
+    write_auth_file(
+        AuthFileParams {
+            openai_api_key: None,
+            chatgpt_plan_type: Some(plan_type.to_string()),
+            chatgpt_account_id: Some(account_id.to_string()),
+        },
+        codex_home,
+    )?;
+    let auth_path = get_auth_file(codex_home);
+    let mut auth: serde_json::Value = serde_json::from_slice(&std::fs::read(&auth_path)?)?;
+    auth["tokens"]["account_id"] = json!(account_id);
+    std::fs::write(auth_path, serde_json::to_vec_pretty(&auth)?)
+}
+
+fn rotate_auth_tokens(
+    codex_home: &Path,
+    access_token: &str,
+    refresh_token: &str,
+) -> std::io::Result<()> {
+    let mut auth = load_auth_dot_json(
+        codex_home,
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::Direct,
+    )?
+    .ok_or_else(|| std::io::Error::other("auth data is not available"))?;
+    let tokens = auth.tokens.get_or_insert_with(TokenData::default);
+    tokens.access_token = access_token.to_string();
+    tokens.refresh_token = refresh_token.to_string();
+    auth.last_refresh = Some(Utc::now());
+    save_auth(
+        codex_home,
+        &auth,
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::Direct,
+    )
+}
+
+fn blocking_refresh_server(
+    status: u16,
+    response_body: serde_json::Value,
+) -> (
+    String,
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tiny_http::Server::from_listener(listener, None).unwrap();
+    let (request_started_tx, request_started_rx) = tokio::sync::oneshot::channel();
+    let (release_response_tx, release_response_rx) = std::sync::mpsc::channel();
+    let response_body = response_body.to_string();
+    let server_thread = std::thread::spawn(move || {
+        let mut request = server
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("refresh server should remain available")
+            .expect("refresh request should arrive before timeout");
+        assert_eq!(request.method(), &tiny_http::Method::Post);
+        assert_eq!(request.url(), "/oauth/token");
+        let mut request_body = String::new();
+        std::io::Read::read_to_string(request.as_reader(), &mut request_body)
+            .expect("refresh request body should be readable");
+        request_started_tx
+            .send(())
+            .expect("test should still be waiting for the request");
+        release_response_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("test should release the refresh response");
+        let content_type = tiny_http::Header::from_bytes(
+            b"Content-Type".as_slice(),
+            b"application/json".as_slice(),
+        )
+        .unwrap();
+        request
+            .respond(
+                tiny_http::Response::from_string(response_body)
+                    .with_status_code(status)
+                    .with_header(content_type),
+            )
+            .expect("refresh response should be written");
+    });
+    (
+        format!("http://{address}/oauth/token"),
+        request_started_rx,
+        release_response_tx,
+        server_thread,
+    )
 }
 
 fn write_auth_file(params: AuthFileParams, codex_home: &Path) -> std::io::Result<String> {
@@ -1725,6 +2736,48 @@ async fn enforce_login_restrictions_logs_out_for_method_mismatch() {
     assert!(
         !codex_home.path().join("auth.json").exists(),
         "auth.json should be removed on mismatch"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn auth_home_lock_rejects_unsafe_lock_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let symlink_home = tempdir().unwrap();
+    let symlink_target = symlink_home.path().join("target");
+    std::fs::write(&symlink_target, b"target").unwrap();
+    std::os::unix::fs::symlink(&symlink_target, symlink_home.path().join(".auth.json.lock"))
+        .unwrap();
+    assert!(
+        lock_auth_home(symlink_home.path()).is_err(),
+        "the auth lock must never follow a symlink"
+    );
+
+    let permissive_home = tempdir().unwrap();
+    let permissive_lock = permissive_home.path().join(".auth.json.lock");
+    std::fs::write(&permissive_lock, b"").unwrap();
+    std::fs::set_permissions(&permissive_lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        lock_auth_home(permissive_home.path()).is_err(),
+        "an existing lock file must be private"
+    );
+
+    let linked_home = tempdir().unwrap();
+    let linked_lock = linked_home.path().join(".auth.json.lock");
+    std::fs::write(&linked_lock, b"").unwrap();
+    std::fs::set_permissions(&linked_lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::hard_link(&linked_lock, linked_home.path().join("second-link")).unwrap();
+    assert!(
+        lock_auth_home(linked_home.path()).is_err(),
+        "a multiply linked auth lock must be rejected"
+    );
+
+    let directory_home = tempdir().unwrap();
+    std::fs::create_dir(directory_home.path().join(".auth.json.lock")).unwrap();
+    assert!(
+        lock_auth_home(directory_home.path()).is_err(),
+        "the auth lock path must be a regular file"
     );
 }
 

@@ -48,7 +48,6 @@ use crate::marketplace_upgrade::upgrade_configured_git_marketplaces;
 use crate::remote::REMOTE_GLOBAL_MARKETPLACE_NAME;
 use crate::remote::RecommendedPluginsMode;
 use crate::remote::RemoteInstalledPlugin;
-use crate::remote::RemoteInstalledPluginBundleSyncOutcome;
 use crate::remote::RemotePluginCatalogError;
 use crate::remote::RemotePluginMaterialization;
 use crate::remote::RemotePluginScope;
@@ -109,11 +108,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
+use tokio::sync::Mutex;
 use tokio::sync::OnceCell;
+use tokio::sync::OwnedRwLockReadGuard;
+use tokio::sync::RwLock as AsyncRwLock;
 use tokio::sync::Semaphore;
 use tokio::sync::watch;
+use tracing::info;
 use tracing::instrument;
 use tracing::warn;
 
@@ -183,11 +187,13 @@ struct FeaturedPluginIdsCacheKey {
     account_id: Option<String>,
     chatgpt_user_id: Option<String>,
     is_workspace_account: bool,
+    auth_identity_generation: u64,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct RecommendedPluginsCacheKey {
     chatgpt_base_url: String,
+    auth_identity_generation: u64,
 }
 
 #[derive(Clone)]
@@ -200,6 +206,8 @@ struct CachedFeaturedPluginIds {
 struct RemoteInstalledPluginsCacheRefreshRequest {
     service_config: RemotePluginServiceConfig,
     auth: Option<CodexAuth>,
+    auth_identity_generation: u64,
+    auth_epoch_fence: Option<RemoteAuthEpochFence>,
     notify: RemoteInstalledPluginsCacheRefreshNotify,
     // App-server attaches side effects such as skills metadata invalidation and MCP refreshes when
     // remote installed state changes.
@@ -222,22 +230,97 @@ struct RemoteInstalledPluginsCacheRefreshState {
     in_flight: bool,
 }
 
+struct RemoteInstalledPluginBundleSyncRequest {
+    service_config: RemotePluginServiceConfig,
+    auth: Option<CodexAuth>,
+    auth_identity_generation: u64,
+    auth_epoch_fence: Option<RemoteAuthEpochFence>,
+    on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
+}
+
+#[derive(Default)]
+struct RemoteInstalledPluginBundleSyncState {
+    requested: Option<RemoteInstalledPluginBundleSyncRequest>,
+    in_flight: bool,
+}
+
 struct RemoteCatalogCacheRefreshRequest {
     service_config: RemotePluginServiceConfig,
     auth: Option<CodexAuth>,
+    auth_identity_generation: u64,
+    auth_epoch_fence: Option<RemoteAuthEpochFence>,
     scopes: BTreeSet<RemotePluginScope>,
     mode: RemoteCatalogCacheRefreshMode,
+    on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
 }
 
 impl RemoteCatalogCacheRefreshRequest {
     fn has_same_cache_identity(&self, other: &Self) -> bool {
-        self.service_config == other.service_config
+        self.auth_identity_generation == other.auth_identity_generation
+            && RemoteAuthEpochFence::same_optional(
+                self.auth_epoch_fence.as_ref(),
+                other.auth_epoch_fence.as_ref(),
+            )
+            && self.service_config == other.service_config
             && self.auth.as_ref().and_then(CodexAuth::get_account_id)
                 == other.auth.as_ref().and_then(CodexAuth::get_account_id)
             && self.auth.as_ref().and_then(CodexAuth::get_chatgpt_user_id)
                 == other.auth.as_ref().and_then(CodexAuth::get_chatgpt_user_id)
             && self.auth.as_ref().map(CodexAuth::is_workspace_account)
                 == other.auth.as_ref().map(CodexAuth::is_workspace_account)
+    }
+}
+
+#[derive(Clone)]
+struct RemoteAuthEpochFence {
+    auth_manager: Arc<AuthManager>,
+    account_id: Option<String>,
+}
+
+impl RemoteAuthEpochFence {
+    fn new(auth_manager: Arc<AuthManager>, auth: Option<&CodexAuth>) -> Self {
+        Self {
+            auth_manager,
+            account_id: auth.and_then(CodexAuth::get_account_id),
+        }
+    }
+
+    fn same_optional(left: Option<&Self>, right: Option<&Self>) -> bool {
+        match (left, right) {
+            (Some(left), Some(right)) => {
+                Arc::ptr_eq(&left.auth_manager, &right.auth_manager)
+                    && left.account_id == right.account_id
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn is_current(
+        &self,
+        plugins_manager: &PluginsManager,
+        auth: Option<&CodexAuth>,
+        auth_identity_generation: u64,
+    ) -> bool {
+        auth.and_then(CodexAuth::get_account_id) == self.account_id
+            && self
+                .auth_manager
+                .auth_cached()
+                .and_then(|auth| auth.get_account_id())
+                == self.account_id
+            && plugins_manager.remote_auth_identity_generation_for(auth)
+                == Some(auth_identity_generation)
+    }
+
+    async fn acquire_if_current(
+        &self,
+        plugins_manager: &PluginsManager,
+        auth: Option<&CodexAuth>,
+        auth_identity_generation: u64,
+    ) -> Option<OwnedRwLockReadGuard<()>> {
+        let guard = self.auth_manager.acquire_auth_epoch_read().await;
+        self.is_current(plugins_manager, auth, auth_identity_generation)
+            .then_some(guard)
     }
 }
 
@@ -305,19 +388,32 @@ fn remote_plugin_service_config(config: &PluginsConfigInput) -> RemotePluginServ
 fn featured_plugin_ids_cache_key(
     config: &PluginsConfigInput,
     auth: Option<&CodexAuth>,
+    auth_identity_generation: u64,
 ) -> FeaturedPluginIdsCacheKey {
     FeaturedPluginIdsCacheKey {
         chatgpt_base_url: config.chatgpt_base_url.clone(),
         account_id: auth.and_then(CodexAuth::get_account_id),
         chatgpt_user_id: auth.and_then(CodexAuth::get_chatgpt_user_id),
         is_workspace_account: auth.is_some_and(CodexAuth::is_workspace_account),
+        auth_identity_generation,
     }
 }
 
-fn recommended_plugins_cache_key(config: &PluginsConfigInput) -> RecommendedPluginsCacheKey {
+fn recommended_plugins_cache_key(
+    config: &PluginsConfigInput,
+    auth_identity_generation: u64,
+) -> RecommendedPluginsCacheKey {
     RecommendedPluginsCacheKey {
         chatgpt_base_url: config.chatgpt_base_url.clone(),
+        auth_identity_generation,
     }
+}
+
+#[derive(Default)]
+struct RemoteAuthIdentityState {
+    account_id: Option<String>,
+    generation: u64,
+    bound: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -442,14 +538,49 @@ pub struct PluginsManager {
     loaded_plugins_cache: RwLock<LoadedPluginsCache>,
     loaded_plugins_load_semaphore: Semaphore,
     skill_root_scan_slots: Arc<Semaphore>,
+    effective_plugins_epoch: Arc<AsyncRwLock<()>>,
+    effective_plugins_generation: AtomicU64,
     tool_suggest_metadata_cache: ToolSuggestMetadataCache,
     remote_installed_plugins_cache: RwLock<Option<Vec<RemoteInstalledPlugin>>>,
     remote_installed_plugins_cache_refresh_state: RwLock<RemoteInstalledPluginsCacheRefreshState>,
+    remote_installed_plugin_bundle_sync_lock: Mutex<()>,
+    remote_installed_plugin_bundle_sync_state: RwLock<RemoteInstalledPluginBundleSyncState>,
     remote_catalog_cache_refresh_state: RwLock<RemoteCatalogCacheRefreshState>,
+    remote_auth_identity: RwLock<RemoteAuthIdentityState>,
     restriction_product: Option<Product>,
     auth_mode: RwLock<Option<AuthMode>>,
     analytics_events_client: RwLock<Option<AnalyticsEventsClient>>,
     plugin_install_source: PluginInstallSource,
+}
+
+/// Stable snapshot of effective plugin state held across a context commit.
+pub struct EffectivePluginsEpochReadGuard {
+    _guard: OwnedRwLockReadGuard<()>,
+    generation: u64,
+}
+
+struct EffectivePluginsMutationGuard<'a> {
+    manager: &'a PluginsManager,
+}
+
+impl<'a> EffectivePluginsMutationGuard<'a> {
+    fn new(manager: &'a PluginsManager) -> Self {
+        manager.advance_effective_plugins_generation();
+        Self { manager }
+    }
+}
+
+impl Drop for EffectivePluginsMutationGuard<'_> {
+    fn drop(&mut self) {
+        self.manager.advance_effective_plugins_generation();
+    }
+}
+
+impl EffectivePluginsEpochReadGuard {
+    /// Mutation generation observed after acquiring the effective-plugin read epoch.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 #[derive(Clone)]
@@ -544,14 +675,21 @@ impl PluginsManager {
             loaded_plugins_cache: RwLock::new(LoadedPluginsCache::default()),
             loaded_plugins_load_semaphore: Semaphore::new(/*permits*/ 1),
             skill_root_scan_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_ROOT_SCANS)),
+            effective_plugins_epoch: Arc::new(AsyncRwLock::new(())),
+            effective_plugins_generation: AtomicU64::new(0),
             tool_suggest_metadata_cache: ToolSuggestMetadataCache::new(),
             remote_installed_plugins_cache: RwLock::new(None),
             remote_installed_plugins_cache_refresh_state: RwLock::new(
                 RemoteInstalledPluginsCacheRefreshState::default(),
             ),
+            remote_installed_plugin_bundle_sync_lock: Mutex::new(()),
+            remote_installed_plugin_bundle_sync_state: RwLock::new(
+                RemoteInstalledPluginBundleSyncState::default(),
+            ),
             remote_catalog_cache_refresh_state: RwLock::new(
                 RemoteCatalogCacheRefreshState::default(),
             ),
+            remote_auth_identity: RwLock::new(RemoteAuthIdentityState::default()),
             restriction_product,
             auth_mode: RwLock::new(auth_mode),
             analytics_events_client: RwLock::new(None),
@@ -580,6 +718,131 @@ impl PluginsManager {
         match self.auth_mode.read() {
             Ok(auth_mode_guard) => *auth_mode_guard,
             Err(err) => *err.into_inner(),
+        }
+    }
+
+    /// Prevents effective plugin state from changing while a caller validates
+    /// and commits a context derived from that state.
+    ///
+    /// Callers that also acquire a runtime-invalidation guard must acquire
+    /// this guard first. Plugin mutation callbacks run while holding the
+    /// matching write guard and may acquire the runtime-invalidation lock.
+    pub async fn acquire_effective_plugins_epoch_read(&self) -> EffectivePluginsEpochReadGuard {
+        let guard = Arc::clone(&self.effective_plugins_epoch).read_owned().await;
+        let generation = self.effective_plugins_generation();
+        debug_assert!(Self::effective_plugins_generation_is_stable(generation));
+        EffectivePluginsEpochReadGuard {
+            _guard: guard,
+            generation,
+        }
+    }
+
+    /// Returns the monotonic generation of account-scoped effective plugin state.
+    /// Odd values identify a mutation in progress; completed epochs are even.
+    pub fn effective_plugins_generation(&self) -> u64 {
+        self.effective_plugins_generation.load(Ordering::Acquire)
+    }
+
+    /// Returns whether a sampled generation represents a completed mutation epoch.
+    pub fn effective_plugins_generation_is_stable(generation: u64) -> bool {
+        generation.is_multiple_of(2)
+    }
+
+    fn advance_effective_plugins_generation(&self) {
+        self.effective_plugins_generation
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Rebind account-scoped plugin state to an exact ChatGPT account identity.
+    ///
+    /// Completion is the admission fence: all old account-scoped runtime state is already
+    /// invisible, queued work has been discarded, and in-flight work from an older generation can
+    /// no longer publish cache entries or effective-plugin callbacks. Rebinding the same account
+    /// (for example after a token refresh) retains its caches.
+    pub async fn rebind_auth_identity(&self, account_id: Option<String>) -> bool {
+        // Bundle synchronization mutates a shared on-disk cache. Serialize the identity fence
+        // behind any active sync, and ahead of all sync work queued after this rebind request.
+        let _bundle_sync_guard = self.remote_installed_plugin_bundle_sync_lock.lock().await;
+        let _effective_plugins_guard = self.effective_plugins_epoch.write().await;
+        let mut identity = match self.remote_auth_identity.write() {
+            Ok(identity) => identity,
+            Err(err) => err.into_inner(),
+        };
+        if identity.bound && identity.account_id == account_id {
+            return false;
+        }
+
+        let _effective_plugins_mutation = EffectivePluginsMutationGuard::new(self);
+
+        identity.bound = true;
+        identity.account_id = account_id;
+        identity.generation = identity.generation.wrapping_add(1);
+
+        // Keep the identity write guard until every account-scoped cache and pending queue is
+        // empty. Publishers take the corresponding read guard while committing, so either an old
+        // publication completes before this fence and is cleared here, or it observes the new
+        // generation and is rejected.
+        {
+            let mut state = match self.remote_installed_plugins_cache_refresh_state.write() {
+                Ok(state) => state,
+                Err(err) => err.into_inner(),
+            };
+            state.requested = None;
+        }
+        {
+            let mut state = match self.remote_installed_plugin_bundle_sync_state.write() {
+                Ok(state) => state,
+                Err(err) => err.into_inner(),
+            };
+            state.requested = None;
+        }
+        {
+            let mut state = match self.remote_catalog_cache_refresh_state.write() {
+                Ok(state) => state,
+                Err(err) => err.into_inner(),
+            };
+            state.requests.clear();
+        }
+        {
+            let mut refreshes = match self.recommended_plugins_refreshes.write() {
+                Ok(refreshes) => refreshes,
+                Err(err) => err.into_inner(),
+            };
+            refreshes.clear();
+        }
+        {
+            let mut cache = match self.recommended_plugins_cache.write() {
+                Ok(cache) => cache,
+                Err(err) => err.into_inner(),
+            };
+            cache.clear();
+        }
+        {
+            let mut cache = match self.remote_installed_plugins_cache.write() {
+                Ok(cache) => cache,
+                Err(err) => err.into_inner(),
+            };
+            *cache = None;
+        }
+        self.clear_cache();
+        true
+    }
+
+    fn remote_auth_identity_generation_for(&self, auth: Option<&CodexAuth>) -> Option<u64> {
+        let identity = match self.remote_auth_identity.read() {
+            Ok(identity) => identity,
+            Err(err) => err.into_inner(),
+        };
+        if identity.bound && identity.account_id != auth.and_then(CodexAuth::get_account_id) {
+            return None;
+        }
+        Some(identity.generation)
+    }
+
+    fn remote_auth_identity_generation(&self) -> u64 {
+        match self.remote_auth_identity.read() {
+            Ok(identity) => identity.generation,
+            Err(err) => err.into_inner().generation,
         }
     }
 
@@ -1021,6 +1284,12 @@ impl PluginsManager {
         visible_marketplaces: &[&str],
         on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
     ) -> Result<Vec<crate::remote::RemoteMarketplace>, RemotePluginCatalogError> {
+        let Some(auth_identity_generation) = self.remote_auth_identity_generation_for(auth) else {
+            return Err(RemotePluginCatalogError::UnexpectedResponse(
+                "remote plugin account identity changed while the request was in flight"
+                    .to_string(),
+            ));
+        };
         let plugins = crate::remote::fetch_remote_installed_plugins(
             &remote_plugin_service_config(config),
             auth,
@@ -1030,14 +1299,51 @@ impl PluginsManager {
             &plugins,
             visible_marketplaces,
         );
-        let changed = self.write_remote_installed_plugins_cache(plugins);
-        if changed && let Some(on_effective_plugins_changed) = on_effective_plugins_changed {
-            on_effective_plugins_changed(EffectivePluginsChange::default());
+        if !self
+            .publish_remote_installed_plugins_if_current(
+                auth_identity_generation,
+                plugins,
+                RemoteInstalledPluginsCacheRefreshNotify::IfCacheChanged,
+                on_effective_plugins_changed,
+                EffectivePluginsChange::default(),
+            )
+            .await
+        {
+            return Err(RemotePluginCatalogError::UnexpectedResponse(
+                "remote plugin account identity changed while the request was in flight"
+                    .to_string(),
+            ));
         }
         Ok(marketplaces)
     }
 
+    #[cfg(test)]
     fn write_remote_installed_plugins_cache(&self, plugins: Vec<RemoteInstalledPlugin>) -> bool {
+        let auth_identity_generation = self.remote_auth_identity_generation();
+        self.write_remote_installed_plugins_cache_if_current(auth_identity_generation, plugins)
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    fn write_remote_installed_plugins_cache_if_current(
+        &self,
+        auth_identity_generation: u64,
+        plugins: Vec<RemoteInstalledPlugin>,
+    ) -> Option<bool> {
+        let identity = match self.remote_auth_identity.read() {
+            Ok(identity) => identity,
+            Err(err) => err.into_inner(),
+        };
+        if identity.generation != auth_identity_generation {
+            return None;
+        }
+        Some(self.write_remote_installed_plugins_cache_unfenced(plugins))
+    }
+
+    fn write_remote_installed_plugins_cache_unfenced(
+        &self,
+        plugins: Vec<RemoteInstalledPlugin>,
+    ) -> bool {
         let mut cache = match self.remote_installed_plugins_cache.write() {
             Ok(cache) => cache,
             Err(err) => err.into_inner(),
@@ -1052,6 +1358,26 @@ impl PluginsManager {
     }
 
     pub fn clear_remote_installed_plugins_cache(&self) -> bool {
+        let auth_identity_generation = self.remote_auth_identity_generation();
+        self.clear_remote_installed_plugins_cache_if_current(auth_identity_generation)
+            .unwrap_or(false)
+    }
+
+    fn clear_remote_installed_plugins_cache_if_current(
+        &self,
+        auth_identity_generation: u64,
+    ) -> Option<bool> {
+        let identity = match self.remote_auth_identity.read() {
+            Ok(identity) => identity,
+            Err(err) => err.into_inner(),
+        };
+        if identity.generation != auth_identity_generation {
+            return None;
+        }
+        Some(self.clear_remote_installed_plugins_cache_unfenced())
+    }
+
+    fn clear_remote_installed_plugins_cache_unfenced(&self) -> bool {
         let mut cache = match self.remote_installed_plugins_cache.write() {
             Ok(cache) => cache,
             Err(err) => err.into_inner(),
@@ -1065,11 +1391,77 @@ impl PluginsManager {
         true
     }
 
+    async fn publish_remote_installed_plugins_if_current(
+        &self,
+        auth_identity_generation: u64,
+        plugins: Vec<RemoteInstalledPlugin>,
+        notify: RemoteInstalledPluginsCacheRefreshNotify,
+        on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
+        change: EffectivePluginsChange,
+    ) -> bool {
+        let _effective_plugins_guard = self.effective_plugins_epoch.write().await;
+        let identity = match self.remote_auth_identity.read() {
+            Ok(identity) => identity,
+            Err(err) => err.into_inner(),
+        };
+        if identity.generation != auth_identity_generation {
+            return false;
+        }
+        let _effective_plugins_mutation = EffectivePluginsMutationGuard::new(self);
+        let changed = self.write_remote_installed_plugins_cache_unfenced(plugins);
+        let should_notify = changed
+            || !change.materialized_remote_plugins.is_empty()
+            || matches!(
+                notify,
+                RemoteInstalledPluginsCacheRefreshNotify::AfterSuccessfulRefresh
+            );
+        if should_notify && let Some(on_effective_plugins_changed) = on_effective_plugins_changed {
+            on_effective_plugins_changed(change);
+        }
+        true
+    }
+
+    async fn publish_remote_installed_plugins_clear_if_current(
+        &self,
+        auth_identity_generation: u64,
+        on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
+    ) -> bool {
+        let _effective_plugins_guard = self.effective_plugins_epoch.write().await;
+        let identity = match self.remote_auth_identity.read() {
+            Ok(identity) => identity,
+            Err(err) => err.into_inner(),
+        };
+        if identity.generation != auth_identity_generation {
+            return false;
+        }
+        let _effective_plugins_mutation = EffectivePluginsMutationGuard::new(self);
+        let changed = self.clear_remote_installed_plugins_cache_unfenced();
+        if changed && let Some(on_effective_plugins_changed) = on_effective_plugins_changed {
+            on_effective_plugins_changed(EffectivePluginsChange::default());
+        }
+        true
+    }
+
     pub fn maybe_start_remote_plugin_caches_refresh(
         self: &Arc<Self>,
         config: &PluginsConfigInput,
         auth: Option<CodexAuth>,
         on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
+    ) {
+        self.maybe_start_remote_plugin_caches_refresh_with_auth_epoch(
+            config,
+            auth,
+            on_effective_plugins_changed,
+            /*auth_epoch_fence*/ None,
+        );
+    }
+
+    fn maybe_start_remote_plugin_caches_refresh_with_auth_epoch(
+        self: &Arc<Self>,
+        config: &PluginsConfigInput,
+        auth: Option<CodexAuth>,
+        on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
+        auth_epoch_fence: Option<RemoteAuthEpochFence>,
     ) {
         self.maybe_start_remote_installed_plugins_cache_refresh_with_notify(
             config,
@@ -1077,13 +1469,46 @@ impl PluginsManager {
             RemoteInstalledPluginsCacheRefreshNotify::IfCacheChanged,
             on_effective_plugins_changed,
             EffectivePluginsChange::default(),
+            auth_epoch_fence.clone(),
         );
 
+        let Some(auth_identity_generation) =
+            self.remote_auth_identity_generation_for(auth.as_ref())
+        else {
+            return;
+        };
         let manager = Arc::clone(self);
         let config = config.clone();
         tokio::spawn(async move {
+            if auth_epoch_fence.is_none() {
+                manager
+                    .recommended_plugins_mode_for_config(&config, auth.as_ref())
+                    .await;
+                return;
+            }
+            let _auth_epoch_guard = match auth_epoch_fence.as_ref() {
+                Some(fence) => {
+                    let Some(guard) = fence
+                        .acquire_if_current(&manager, auth.as_ref(), auth_identity_generation)
+                        .await
+                    else {
+                        return;
+                    };
+                    Some(guard)
+                }
+                None => None,
+            };
+            if auth_epoch_fence.as_ref().is_some_and(|fence| {
+                !fence.is_current(&manager, auth.as_ref(), auth_identity_generation)
+            }) {
+                return;
+            }
             manager
-                .recommended_plugins_mode_for_config(&config, auth.as_ref())
+                .warm_recommended_plugins_cache_for_config_at_generation(
+                    &config,
+                    auth.as_ref(),
+                    auth_identity_generation,
+                )
                 .await;
         });
     }
@@ -1100,6 +1525,7 @@ impl PluginsManager {
             RemoteInstalledPluginsCacheRefreshNotify::AfterSuccessfulRefresh,
             on_effective_plugins_changed,
             EffectivePluginsChange::default(),
+            /*auth_epoch_fence*/ None,
         );
     }
 
@@ -1110,15 +1536,23 @@ impl PluginsManager {
         notify: RemoteInstalledPluginsCacheRefreshNotify,
         on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
         change: EffectivePluginsChange,
+        auth_epoch_fence: Option<RemoteAuthEpochFence>,
     ) {
         if !config.plugins_enabled {
             return;
         }
+        let Some(auth_identity_generation) =
+            self.remote_auth_identity_generation_for(auth.as_ref())
+        else {
+            return;
+        };
 
         self.schedule_remote_installed_plugins_cache_refresh(
             RemoteInstalledPluginsCacheRefreshRequest {
                 service_config: remote_plugin_service_config(config),
                 auth,
+                auth_identity_generation,
+                auth_epoch_fence,
                 notify,
                 on_effective_plugins_changed,
                 change,
@@ -1132,32 +1566,73 @@ impl PluginsManager {
         auth: Option<CodexAuth>,
         on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
     ) {
+        self.maybe_start_remote_installed_plugin_bundle_sync_with_auth_epoch(
+            config,
+            auth,
+            on_effective_plugins_changed,
+            /*auth_epoch_fence*/ None,
+        );
+    }
+
+    fn maybe_start_remote_installed_plugin_bundle_sync_with_auth_epoch(
+        self: &Arc<Self>,
+        config: &PluginsConfigInput,
+        auth: Option<CodexAuth>,
+        on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
+        auth_epoch_fence: Option<RemoteAuthEpochFence>,
+    ) {
         if !config.plugins_enabled {
             return;
         }
-
-        let manager = Arc::clone(self);
-        let config_for_refresh = config.clone();
-        let auth_for_refresh = auth.clone();
-        let on_local_cache_changed =
-            Arc::new(move |outcome: RemoteInstalledPluginBundleSyncOutcome| {
-                manager.maybe_start_remote_installed_plugins_cache_refresh_with_notify(
-                    &config_for_refresh,
-                    auth_for_refresh.clone(),
-                    RemoteInstalledPluginsCacheRefreshNotify::AfterSuccessfulRefresh,
-                    on_effective_plugins_changed.clone(),
-                    EffectivePluginsChange {
-                        materialized_remote_plugins: outcome.materialized_remote_plugins,
-                    },
-                );
-            });
-
-        crate::remote::maybe_start_remote_installed_plugin_bundle_sync(
-            self.codex_home.clone(),
-            remote_plugin_service_config(config),
+        let Some(auth_identity_generation) =
+            self.remote_auth_identity_generation_for(auth.as_ref())
+        else {
+            return;
+        };
+        let mut request = RemoteInstalledPluginBundleSyncRequest {
+            service_config: remote_plugin_service_config(config),
             auth,
-            Some(on_local_cache_changed),
-        );
+            auth_identity_generation,
+            auth_epoch_fence,
+            on_effective_plugins_changed,
+        };
+        let should_spawn = {
+            let identity = match self.remote_auth_identity.read() {
+                Ok(identity) => identity,
+                Err(err) => err.into_inner(),
+            };
+            if identity.generation != request.auth_identity_generation {
+                return;
+            }
+            let mut state = match self.remote_installed_plugin_bundle_sync_state.write() {
+                Ok(state) => state,
+                Err(err) => err.into_inner(),
+            };
+            if let Some(existing) = state.requested.as_ref().filter(|existing| {
+                existing.auth_identity_generation == request.auth_identity_generation
+                    && RemoteAuthEpochFence::same_optional(
+                        existing.auth_epoch_fence.as_ref(),
+                        request.auth_epoch_fence.as_ref(),
+                    )
+            }) && request.on_effective_plugins_changed.is_none()
+            {
+                request.on_effective_plugins_changed =
+                    existing.on_effective_plugins_changed.clone();
+            }
+            state.requested = Some(request);
+            if state.in_flight {
+                false
+            } else {
+                state.in_flight = true;
+                true
+            }
+        };
+        if should_spawn {
+            let manager = Arc::clone(self);
+            tokio::spawn(async move {
+                manager.run_remote_installed_plugin_bundle_sync_loop().await;
+            });
+        }
     }
 
     fn maybe_start_remote_catalog_cache_refresh(
@@ -1167,15 +1642,38 @@ impl PluginsManager {
         scopes: BTreeSet<RemotePluginScope>,
         mode: RemoteCatalogCacheRefreshMode,
     ) {
+        self.maybe_start_remote_catalog_cache_refresh_with_auth_epoch(
+            config, auth, scopes, mode, /*auth_epoch_fence*/ None,
+            /*on_effective_plugins_changed*/ None,
+        );
+    }
+
+    fn maybe_start_remote_catalog_cache_refresh_with_auth_epoch(
+        self: &Arc<Self>,
+        config: &PluginsConfigInput,
+        auth: Option<CodexAuth>,
+        scopes: BTreeSet<RemotePluginScope>,
+        mode: RemoteCatalogCacheRefreshMode,
+        auth_epoch_fence: Option<RemoteAuthEpochFence>,
+        on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
+    ) {
         if !config.plugins_enabled || scopes.is_empty() {
             return;
         }
+        let Some(auth_identity_generation) =
+            self.remote_auth_identity_generation_for(auth.as_ref())
+        else {
+            return;
+        };
 
         self.schedule_remote_catalog_cache_refresh(RemoteCatalogCacheRefreshRequest {
             service_config: remote_plugin_service_config(config),
             auth,
+            auth_identity_generation,
+            auth_epoch_fence,
             scopes,
             mode,
+            on_effective_plugins_changed,
         });
     }
 
@@ -1238,11 +1736,19 @@ impl PluginsManager {
         None
     }
 
-    fn write_featured_plugin_ids_cache(
+    fn write_featured_plugin_ids_cache_if_current(
         &self,
+        auth_identity_generation: u64,
         cache_key: FeaturedPluginIdsCacheKey,
         featured_plugin_ids: &[String],
-    ) {
+    ) -> bool {
+        let identity = match self.remote_auth_identity.read() {
+            Ok(identity) => identity,
+            Err(err) => err.into_inner(),
+        };
+        if identity.generation != auth_identity_generation {
+            return false;
+        }
         let mut cache = match self.featured_plugin_ids_cache.write() {
             Ok(cache) => cache,
             Err(err) => err.into_inner(),
@@ -1252,6 +1758,7 @@ impl PluginsManager {
             expires_at: Instant::now() + FEATURED_PLUGIN_IDS_CACHE_TTL,
             featured_plugin_ids: featured_plugin_ids.to_vec(),
         });
+        true
     }
 
     pub async fn featured_plugin_ids_for_config(
@@ -1263,7 +1770,10 @@ impl PluginsManager {
             return Ok(Vec::new());
         }
 
-        let cache_key = featured_plugin_ids_cache_key(config, auth);
+        let Some(auth_identity_generation) = self.remote_auth_identity_generation_for(auth) else {
+            return Err(RemotePluginFetchError::AuthIdentityChanged);
+        };
+        let cache_key = featured_plugin_ids_cache_key(config, auth, auth_identity_generation);
         if let Some(featured_plugin_ids) = self.cached_featured_plugin_ids(&cache_key) {
             return Ok(featured_plugin_ids);
         }
@@ -1273,8 +1783,48 @@ impl PluginsManager {
             self.restriction_product,
         )
         .await?;
-        self.write_featured_plugin_ids_cache(cache_key, &featured_plugin_ids);
+        if !self.write_featured_plugin_ids_cache_if_current(
+            auth_identity_generation,
+            cache_key,
+            &featured_plugin_ids,
+        ) {
+            return Err(RemotePluginFetchError::AuthIdentityChanged);
+        }
         Ok(featured_plugin_ids)
+    }
+
+    async fn warm_recommended_plugins_cache_for_config_at_generation(
+        &self,
+        config: &PluginsConfigInput,
+        auth: Option<&CodexAuth>,
+        auth_identity_generation: u64,
+    ) {
+        if !config.plugins_enabled
+            || !config.remote_plugin_enabled
+            || !auth.is_some_and(CodexAuth::uses_codex_backend)
+            || self.remote_auth_identity_generation_for(auth) != Some(auth_identity_generation)
+        {
+            return;
+        }
+
+        let cache_key = recommended_plugins_cache_key(config, auth_identity_generation);
+        if self.cached_recommended_plugins_mode(&cache_key).is_some() {
+            return;
+        }
+        match crate::remote::fetch_recommended_plugins(&remote_plugin_service_config(config), auth)
+            .await
+        {
+            Ok(mode) => {
+                self.cache_recommended_plugins_mode_if_current(
+                    auth_identity_generation,
+                    cache_key,
+                    mode,
+                );
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to warm recommended plugins cache");
+            }
+        }
     }
 
     #[instrument(
@@ -1297,7 +1847,10 @@ impl PluginsManager {
             return RecommendedPluginsMode::Legacy;
         }
 
-        let cache_key = recommended_plugins_cache_key(config);
+        let Some(auth_identity_generation) = self.remote_auth_identity_generation_for(auth) else {
+            return RecommendedPluginsMode::Legacy;
+        };
+        let cache_key = recommended_plugins_cache_key(config, auth_identity_generation);
         if let Some(cached) = self.cached_recommended_plugins_mode(&cache_key) {
             return cached;
         }
@@ -1325,12 +1878,15 @@ impl PluginsManager {
                 .await
                 {
                     Ok(mode) => {
-                        let mut cache = match self.recommended_plugins_cache.write() {
-                            Ok(cache) => cache,
-                            Err(err) => err.into_inner(),
-                        };
-                        cache.insert(cache_key.clone(), mode.clone());
-                        mode
+                        if self.cache_recommended_plugins_mode_if_current(
+                            auth_identity_generation,
+                            cache_key.clone(),
+                            mode.clone(),
+                        ) {
+                            mode
+                        } else {
+                            RecommendedPluginsMode::Legacy
+                        }
                     }
                     Err(err) => {
                         warn!(error = %err, "failed to load recommended plugins");
@@ -1432,6 +1988,27 @@ impl PluginsManager {
             Err(err) => err.into_inner(),
         };
         cache.get(cache_key).cloned()
+    }
+
+    fn cache_recommended_plugins_mode_if_current(
+        &self,
+        auth_identity_generation: u64,
+        cache_key: RecommendedPluginsCacheKey,
+        mode: RecommendedPluginsMode,
+    ) -> bool {
+        let identity = match self.remote_auth_identity.read() {
+            Ok(identity) => identity,
+            Err(err) => err.into_inner(),
+        };
+        if identity.generation != auth_identity_generation {
+            return false;
+        }
+        let mut cache = match self.recommended_plugins_cache.write() {
+            Ok(cache) => cache,
+            Err(err) => err.into_inner(),
+        };
+        cache.insert(cache_key, mode);
+        true
     }
 
     pub async fn install_plugin(
@@ -2118,10 +2695,14 @@ impl PluginsManager {
         })
     }
 
-    pub fn maybe_start_plugin_startup_tasks_for_config(
+    /// Starts plugin startup work that does not depend on the active auth account.
+    ///
+    /// Managed-auth callers can invoke this before reserving an account, then
+    /// invoke [`Self::maybe_start_account_scoped_plugin_startup_tasks_for_config`]
+    /// with the exact auth selected for the turn.
+    pub fn maybe_start_account_neutral_plugin_startup_tasks_for_config(
         self: &Arc<Self>,
         config: &PluginsConfigInput,
-        auth_manager: Arc<AuthManager>,
         on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
     ) {
         if config.plugins_enabled {
@@ -2180,53 +2761,122 @@ impl PluginsManager {
                     warn!("failed to start configured marketplace auto-upgrade task: {err}");
                 }
             }
-            let config_for_remote_sync = config.clone();
-            let manager = Arc::clone(self);
-            let auth_manager_for_remote_sync = auth_manager.clone();
-            let on_effective_plugins_changed = on_effective_plugins_changed.clone();
-            tokio::spawn(async move {
-                let auth = auth_manager_for_remote_sync.auth().await;
-                manager.maybe_start_remote_plugin_caches_refresh(
-                    &config_for_remote_sync,
-                    auth.clone(),
-                    on_effective_plugins_changed.clone(),
-                );
-                manager.maybe_start_remote_installed_plugin_bundle_sync(
-                    &config_for_remote_sync,
-                    auth.clone(),
-                    on_effective_plugins_changed,
-                );
-                let mut scopes = crate::remote::cached_remote_plugin_catalog_scopes(
-                    manager.codex_home.as_path(),
-                    &remote_plugin_service_config(&config_for_remote_sync),
-                    auth.as_ref(),
-                );
-                if config_for_remote_sync.remote_plugin_enabled {
-                    scopes.insert(RemotePluginScope::Global);
-                } else {
-                    scopes.retain(|scope| *scope == RemotePluginScope::Workspace);
-                }
-                manager.maybe_start_remote_catalog_cache_refresh(
-                    &config_for_remote_sync,
-                    auth,
-                    scopes,
-                    RemoteCatalogCacheRefreshMode::Force,
-                );
-            });
+        }
+    }
 
-            let config_for_featured_plugins = config.clone();
+    /// Starts plugin startup work scoped to one exact auth account.
+    ///
+    /// Each scheduled operation captures the manager's current auth-identity
+    /// generation. A later [`Self::rebind_auth_identity`] prevents this work
+    /// from publishing state for the superseded account.
+    pub fn maybe_start_account_scoped_plugin_startup_tasks_for_config(
+        self: &Arc<Self>,
+        config: &PluginsConfigInput,
+        auth_manager: Arc<AuthManager>,
+        auth: Option<CodexAuth>,
+        on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
+    ) {
+        if !config.plugins_enabled {
+            return;
+        }
+        let Some(auth_identity_generation) =
+            self.remote_auth_identity_generation_for(auth.as_ref())
+        else {
+            return;
+        };
+        let auth_epoch_fence = RemoteAuthEpochFence::new(auth_manager, auth.as_ref());
+
+        self.maybe_start_remote_plugin_caches_refresh_with_auth_epoch(
+            config,
+            auth.clone(),
+            on_effective_plugins_changed.clone(),
+            Some(auth_epoch_fence.clone()),
+        );
+        self.maybe_start_remote_installed_plugin_bundle_sync_with_auth_epoch(
+            config,
+            auth.clone(),
+            on_effective_plugins_changed.clone(),
+            Some(auth_epoch_fence.clone()),
+        );
+
+        let config_for_catalog = config.clone();
+        let auth_for_catalog = auth.clone();
+        let manager = Arc::clone(self);
+        let auth_epoch_fence_for_catalog = auth_epoch_fence.clone();
+        let on_effective_plugins_changed_for_catalog = on_effective_plugins_changed.clone();
+        tokio::spawn(async move {
+            let Some(_auth_epoch_guard) = auth_epoch_fence_for_catalog
+                .acquire_if_current(
+                    &manager,
+                    auth_for_catalog.as_ref(),
+                    auth_identity_generation,
+                )
+                .await
+            else {
+                return;
+            };
+            let mut scopes = crate::remote::cached_remote_plugin_catalog_scopes(
+                manager.codex_home.as_path(),
+                &remote_plugin_service_config(&config_for_catalog),
+                auth_for_catalog.as_ref(),
+            );
+            if config_for_catalog.remote_plugin_enabled {
+                scopes.insert(RemotePluginScope::Global);
+            } else {
+                scopes.retain(|scope| *scope == RemotePluginScope::Workspace);
+            }
+            manager.maybe_start_remote_catalog_cache_refresh_with_auth_epoch(
+                &config_for_catalog,
+                auth_for_catalog,
+                scopes,
+                RemoteCatalogCacheRefreshMode::Force,
+                Some(auth_epoch_fence_for_catalog),
+                on_effective_plugins_changed_for_catalog,
+            );
+        });
+
+        let config_for_featured_plugins = config.clone();
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let Some(_auth_epoch_guard) = auth_epoch_fence
+                .acquire_if_current(&manager, auth.as_ref(), auth_identity_generation)
+                .await
+            else {
+                return;
+            };
+            if let Err(err) = manager
+                .featured_plugin_ids_for_config(&config_for_featured_plugins, auth.as_ref())
+                .await
+            {
+                warn!(
+                    error = %err,
+                    "failed to warm featured plugin ids cache"
+                );
+            }
+        });
+    }
+
+    pub fn maybe_start_plugin_startup_tasks_for_config(
+        self: &Arc<Self>,
+        config: &PluginsConfigInput,
+        auth_manager: Arc<AuthManager>,
+        on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
+    ) {
+        self.maybe_start_account_neutral_plugin_startup_tasks_for_config(
+            config,
+            on_effective_plugins_changed.clone(),
+        );
+        if config.plugins_enabled {
             let manager = Arc::clone(self);
+            let config = config.clone();
             tokio::spawn(async move {
                 let auth = auth_manager.auth().await;
-                if let Err(err) = manager
-                    .featured_plugin_ids_for_config(&config_for_featured_plugins, auth.as_ref())
-                    .await
-                {
-                    warn!(
-                        error = %err,
-                        "failed to warm featured plugin ids cache"
-                    );
-                }
+                manager.maybe_start_account_scoped_plugin_startup_tasks_for_config(
+                    &config,
+                    auth_manager,
+                    auth,
+                    on_effective_plugins_changed,
+                );
             });
         }
     }
@@ -2334,11 +2984,24 @@ impl PluginsManager {
         mut request: RemoteInstalledPluginsCacheRefreshRequest,
     ) {
         let should_spawn = {
+            let identity = match self.remote_auth_identity.read() {
+                Ok(identity) => identity,
+                Err(err) => err.into_inner(),
+            };
+            if identity.generation != request.auth_identity_generation {
+                return;
+            }
             let mut state = match self.remote_installed_plugins_cache_refresh_state.write() {
                 Ok(state) => state,
                 Err(err) => err.into_inner(),
             };
-            if let Some(existing_request) = state.requested.as_ref() {
+            if let Some(existing_request) = state.requested.as_ref().filter(|existing| {
+                existing.auth_identity_generation == request.auth_identity_generation
+                    && RemoteAuthEpochFence::same_optional(
+                        existing.auth_epoch_fence.as_ref(),
+                        request.auth_epoch_fence.as_ref(),
+                    )
+            }) {
                 if matches!(
                     existing_request.notify,
                     RemoteInstalledPluginsCacheRefreshNotify::AfterSuccessfulRefresh
@@ -2401,6 +3064,13 @@ impl PluginsManager {
         request: RemoteCatalogCacheRefreshRequest,
     ) {
         let should_spawn = {
+            let identity = match self.remote_auth_identity.read() {
+                Ok(identity) => identity,
+                Err(err) => err.into_inner(),
+            };
+            if identity.generation != request.auth_identity_generation {
+                return;
+            }
             let mut state = match self.remote_catalog_cache_refresh_state.write() {
                 Ok(state) => state,
                 Err(err) => err.into_inner(),
@@ -2412,6 +3082,9 @@ impl PluginsManager {
             {
                 pending.scopes.extend(request.scopes);
                 pending.auth = request.auth;
+                if pending.on_effective_plugins_changed.is_none() {
+                    pending.on_effective_plugins_changed = request.on_effective_plugins_changed;
+                }
                 pending.mode = match (pending.mode, request.mode) {
                     (RemoteCatalogCacheRefreshMode::Force, _)
                     | (_, RemoteCatalogCacheRefreshMode::Force) => {
@@ -2653,6 +3326,106 @@ impl PluginsManager {
         }
     }
 
+    async fn run_remote_installed_plugin_bundle_sync_loop(self: Arc<Self>) {
+        loop {
+            let request = {
+                let mut state = match self.remote_installed_plugin_bundle_sync_state.write() {
+                    Ok(state) => state,
+                    Err(err) => err.into_inner(),
+                };
+                match state.requested.take() {
+                    Some(request) => request,
+                    None => {
+                        state.in_flight = false;
+                        return;
+                    }
+                }
+            };
+
+            let _auth_epoch_guard = match request.auth_epoch_fence.as_ref() {
+                Some(fence) => {
+                    let Some(guard) = fence
+                        .acquire_if_current(
+                            &self,
+                            request.auth.as_ref(),
+                            request.auth_identity_generation,
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    Some(guard)
+                }
+                None => None,
+            };
+            let _sync_guard = self.remote_installed_plugin_bundle_sync_lock.lock().await;
+            if self.remote_auth_identity_generation_for(request.auth.as_ref())
+                != Some(request.auth_identity_generation)
+                || request.auth_epoch_fence.as_ref().is_some_and(|fence| {
+                    !fence.is_current(
+                        &self,
+                        request.auth.as_ref(),
+                        request.auth_identity_generation,
+                    )
+                })
+            {
+                continue;
+            }
+            let _effective_plugins_guard = self.effective_plugins_epoch.write().await;
+            let _effective_plugins_mutation = EffectivePluginsMutationGuard::new(&self);
+
+            match crate::remote::sync_remote_installed_plugin_bundles_once(
+                self.codex_home.clone(),
+                &request.service_config,
+                request.auth.as_ref(),
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    info!(
+                        materialized_remote_plugins = ?outcome.materialized_remote_plugins,
+                        removed_cache_plugin_ids = ?outcome.removed_cache_plugin_ids,
+                        failed_remote_plugin_ids = ?outcome.failed_remote_plugin_ids,
+                        "completed remote installed plugin bundle sync"
+                    );
+                    if outcome.changed_local_cache()
+                        && self.remote_auth_identity_generation_for(request.auth.as_ref())
+                            == Some(request.auth_identity_generation)
+                        && request.auth_epoch_fence.as_ref().is_none_or(|fence| {
+                            fence.is_current(
+                                &self,
+                                request.auth.as_ref(),
+                                request.auth_identity_generation,
+                            )
+                        })
+                    {
+                        if let Some(on_effective_plugins_changed) =
+                            request.on_effective_plugins_changed.as_ref()
+                        {
+                            on_effective_plugins_changed(EffectivePluginsChange::default());
+                        }
+                        self.schedule_remote_installed_plugins_cache_refresh(
+                            RemoteInstalledPluginsCacheRefreshRequest {
+                                service_config: request.service_config,
+                                auth: request.auth,
+                                auth_identity_generation: request.auth_identity_generation,
+                                auth_epoch_fence: request.auth_epoch_fence,
+                                notify: RemoteInstalledPluginsCacheRefreshNotify::AfterSuccessfulRefresh,
+                                on_effective_plugins_changed: request.on_effective_plugins_changed,
+                                change: EffectivePluginsChange {
+                                    materialized_remote_plugins: outcome.materialized_remote_plugins,
+                                },
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "remote installed plugin bundle sync failed");
+                }
+            }
+        }
+    }
+
     async fn run_remote_installed_plugins_cache_refresh_loop(self: Arc<Self>) {
         loop {
             let request = {
@@ -2669,6 +3442,35 @@ impl PluginsManager {
                 }
             };
 
+            let _auth_epoch_guard = match request.auth_epoch_fence.as_ref() {
+                Some(fence) => {
+                    let Some(guard) = fence
+                        .acquire_if_current(
+                            &self,
+                            request.auth.as_ref(),
+                            request.auth_identity_generation,
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    Some(guard)
+                }
+                None => None,
+            };
+            if self.remote_auth_identity_generation_for(request.auth.as_ref())
+                != Some(request.auth_identity_generation)
+                || request.auth_epoch_fence.as_ref().is_some_and(|fence| {
+                    !fence.is_current(
+                        &self,
+                        request.auth.as_ref(),
+                        request.auth_identity_generation,
+                    )
+                })
+            {
+                continue;
+            }
+
             let installed_plugins = crate::remote::fetch_remote_installed_plugins(
                 &request.service_config,
                 request.auth.as_ref(),
@@ -2678,30 +3480,39 @@ impl PluginsManager {
                 Ok(installed_plugins) => {
                     // TODO(remote plugins): reconcile missing or stale local bundles before
                     // publishing remote installed state as effective local plugin config.
-                    let changed = self.write_remote_installed_plugins_cache(installed_plugins);
-                    let should_notify = changed
-                        || !request.change.materialized_remote_plugins.is_empty()
-                        || matches!(
+                    if request.auth_epoch_fence.as_ref().is_none_or(|fence| {
+                        fence.is_current(
+                            &self,
+                            request.auth.as_ref(),
+                            request.auth_identity_generation,
+                        )
+                    }) {
+                        self.publish_remote_installed_plugins_if_current(
+                            request.auth_identity_generation,
+                            installed_plugins,
                             request.notify,
-                            RemoteInstalledPluginsCacheRefreshNotify::AfterSuccessfulRefresh
-                        );
-                    if should_notify
-                        && let Some(on_effective_plugins_changed) =
-                            request.on_effective_plugins_changed
-                    {
-                        on_effective_plugins_changed(request.change);
+                            request.on_effective_plugins_changed,
+                            request.change,
+                        )
+                        .await;
                     }
                 }
                 Err(
                     RemotePluginCatalogError::AuthRequired
                     | RemotePluginCatalogError::UnsupportedAuthMode,
                 ) => {
-                    let changed = self.clear_remote_installed_plugins_cache();
-                    if changed
-                        && let Some(on_effective_plugins_changed) =
-                            request.on_effective_plugins_changed
-                    {
-                        on_effective_plugins_changed(EffectivePluginsChange::default());
+                    if request.auth_epoch_fence.as_ref().is_none_or(|fence| {
+                        fence.is_current(
+                            &self,
+                            request.auth.as_ref(),
+                            request.auth_identity_generation,
+                        )
+                    }) {
+                        self.publish_remote_installed_plugins_clear_if_current(
+                            request.auth_identity_generation,
+                            request.on_effective_plugins_changed,
+                        )
+                        .await;
                     }
                 }
                 Err(err) => {
@@ -2734,6 +3545,35 @@ impl PluginsManager {
                 }
             };
 
+            let _auth_epoch_guard = match request.auth_epoch_fence.as_ref() {
+                Some(fence) => {
+                    let Some(guard) = fence
+                        .acquire_if_current(
+                            &self,
+                            request.auth.as_ref(),
+                            request.auth_identity_generation,
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    Some(guard)
+                }
+                None => None,
+            };
+            if self.remote_auth_identity_generation_for(request.auth.as_ref())
+                != Some(request.auth_identity_generation)
+                || request.auth_epoch_fence.as_ref().is_some_and(|fence| {
+                    !fence.is_current(
+                        &self,
+                        request.auth.as_ref(),
+                        request.auth_identity_generation,
+                    )
+                })
+            {
+                continue;
+            }
+
             for scope in request.scopes {
                 if request.mode == RemoteCatalogCacheRefreshMode::OnlyIfStale
                     && crate::remote::has_fresh_cached_remote_plugin_catalog(
@@ -2746,6 +3586,20 @@ impl PluginsManager {
                     continue;
                 }
 
+                let _effective_plugins_guard = self.effective_plugins_epoch.write().await;
+                if self.remote_auth_identity_generation_for(request.auth.as_ref())
+                    != Some(request.auth_identity_generation)
+                    || request.auth_epoch_fence.as_ref().is_some_and(|fence| {
+                        !fence.is_current(
+                            &self,
+                            request.auth.as_ref(),
+                            request.auth_identity_generation,
+                        )
+                    })
+                {
+                    break;
+                }
+                let _effective_plugins_mutation = EffectivePluginsMutationGuard::new(&self);
                 match crate::remote::fetch_and_cache_remote_plugin_catalog(
                     self.codex_home.as_path(),
                     &request.service_config,
@@ -2754,7 +3608,13 @@ impl PluginsManager {
                 )
                 .await
                 {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if let Some(on_effective_plugins_changed) =
+                            request.on_effective_plugins_changed.as_ref()
+                        {
+                            on_effective_plugins_changed(EffectivePluginsChange::default());
+                        }
+                    }
                     Err(
                         RemotePluginCatalogError::AuthRequired
                         | RemotePluginCatalogError::UnsupportedAuthMode,

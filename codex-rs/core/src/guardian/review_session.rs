@@ -1171,6 +1171,7 @@ mod tests {
                     rx_event,
                     agent_status,
                     session_loop_termination: crate::session::completed_session_loop_termination(),
+                    pending_admission_registry: Default::default(),
                 },
                 cancel_token: CancellationToken::new(),
                 reuse_key,

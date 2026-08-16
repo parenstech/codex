@@ -66,6 +66,7 @@ use crate::outgoing_message::QueuedOutgoingMessage;
 use crate::transport::CHANNEL_CAPACITY;
 use crate::transport::OutboundConnectionState;
 use crate::transport::route_outgoing_envelope;
+use codex_analytics::AnalyticsEventsClient;
 use codex_analytics::AppServerRpcTransport;
 use codex_app_server_protocol::ClientNotification;
 use codex_app_server_protocol::ClientRequest;
@@ -101,6 +102,20 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_ACK_TIMEOUT: Duration = Duration::from_secs(35);
 /// Default bounded channel capacity for in-process runtime queues.
 pub const DEFAULT_IN_PROCESS_CHANNEL_CAPACITY: usize = CHANNEL_CAPACITY;
+
+fn analytics_events_client_for_startup<F>(
+    speculative_account_startup_suppressed: bool,
+    create_client: F,
+) -> AnalyticsEventsClient
+where
+    F: FnOnce() -> AnalyticsEventsClient,
+{
+    if speculative_account_startup_suppressed {
+        AnalyticsEventsClient::disabled()
+    } else {
+        create_client()
+    }
+}
 
 type PendingClientRequestResponse = std::result::Result<Result, JSONRPCErrorError>;
 
@@ -414,8 +429,10 @@ async fn start_uninitialized(args: InProcessStartArgs) -> IoResult<InProcessClie
         let auth_manager =
             AuthManager::shared_from_config(args.config.as_ref(), args.enable_codex_api_key_env)
                 .await;
-        let analytics_events_client =
-            analytics_events_client_from_config(Arc::clone(&auth_manager), args.config.as_ref());
+        let analytics_events_client = analytics_events_client_for_startup(
+            codex_core::turn_auth::speculative_account_startup_suppressed(),
+            || analytics_events_client_from_config(Arc::clone(&auth_manager), args.config.as_ref()),
+        );
         let analytics_events_flush_client = analytics_events_client.clone();
         let outgoing_message_sender = Arc::new(OutgoingMessageSender::new(
             outgoing_tx,
@@ -547,14 +564,16 @@ async fn start_uninitialized(args: InProcessStartArgs) -> IoResult<InProcessClie
                 }
             }
 
-            processor.clear_runtime_references();
             processor.cancel_active_login().await;
             processor
                 .connection_closed(IN_PROCESS_CONNECTION_ID, &session)
                 .await;
             processor.clear_all_thread_listeners().await;
             processor.drain_background_tasks().await;
-            processor.shutdown_threads().await;
+            let account_leases_released = processor.shutdown_threads().await;
+            processor
+                .clear_runtime_references(account_leases_released)
+                .await;
         });
         let mut pending_request_responses =
             HashMap::<RequestId, oneshot::Sender<PendingClientRequestResponse>>::new();
@@ -789,7 +808,40 @@ mod tests {
     use codex_core::config::ConfigBuilder;
     use pretty_assertions::assert_eq;
     use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
+
+    #[test]
+    fn suppressed_startup_never_constructs_account_authenticated_analytics_client() {
+        let client_factory_calls = Arc::new(AtomicUsize::new(0));
+        let observed_calls = Arc::clone(&client_factory_calls);
+
+        let _client = analytics_events_client_for_startup(
+            /*speculative_account_startup_suppressed*/ true,
+            move || {
+                observed_calls.fetch_add(1, Ordering::SeqCst);
+                AnalyticsEventsClient::disabled()
+            },
+        );
+
+        assert_eq!(client_factory_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn ordinary_startup_constructs_account_authenticated_analytics_client_once() {
+        let client_factory_calls = Arc::new(AtomicUsize::new(0));
+        let observed_calls = Arc::clone(&client_factory_calls);
+
+        let _client = analytics_events_client_for_startup(
+            /*speculative_account_startup_suppressed*/ false,
+            move || {
+                observed_calls.fetch_add(1, Ordering::SeqCst);
+                AnalyticsEventsClient::disabled()
+            },
+        );
+
+        assert_eq!(client_factory_calls.load(Ordering::SeqCst), 1);
+    }
 
     async fn build_test_config(codex_home: &Path) -> Config {
         match ConfigBuilder::default()

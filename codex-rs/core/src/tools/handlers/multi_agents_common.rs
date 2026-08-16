@@ -181,7 +181,8 @@ pub(crate) fn build_agent_spawn_config(
     environment: Option<&TurnEnvironment>,
 ) -> Result<Config, FunctionCallError> {
     let mut config = build_agent_shared_config(turn, environment)?;
-    config.base_instructions = Some(base_instructions.text.clone());
+    config.base_instructions =
+        (!turn.base_instructions_is_model_derived).then(|| base_instructions.text.clone());
     Ok(config)
 }
 

@@ -37,21 +37,20 @@ impl Session {
             selected_capability_root_count = step_context.selected_capability_roots.len(),
             "building step world state"
         );
-        let (previous_model, previous_context, base_instructions) = {
+        let (previous_model, previous_context) = {
             let state = self.state.lock().await;
             (
                 state
                     .previous_turn_settings()
                     .map(|previous| previous.model),
                 state.reference_context_item(),
-                state.session_configuration.base_instructions.clone(),
             )
         };
         let model_instructions = turn_context
             .model_info
             .get_model_instructions(turn_context.personality);
         let personality_is_baked = turn_context.model_info.supports_personality()
-            && base_instructions == model_instructions;
+            && turn_context.base_instructions.text == model_instructions;
         let environment_subagents = if turn_context.config.include_environment_context {
             self.services
                 .agent_control

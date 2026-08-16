@@ -75,6 +75,9 @@ pub enum RemotePluginMutationError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RemotePluginFetchError {
+    #[error("remote plugin account identity changed while the request was in flight")]
+    AuthIdentityChanged,
+
     #[error("invalid chatgpt base url for remote featured plugin request: {0}")]
     InvalidBaseUrl(#[source] url::ParseError),
 

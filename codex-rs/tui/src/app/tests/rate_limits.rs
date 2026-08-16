@@ -100,6 +100,18 @@ fn deliver_usage_limit_error(app: &mut App) {
     );
 }
 
+#[test]
+fn managed_startup_skips_out_of_turn_rate_limit_prefetch() {
+    assert!(!should_prefetch_startup_rate_limits(
+        /*requires_openai_auth*/ true, /*has_chatgpt_account*/ true,
+        /*managed_turn_auth*/ true,
+    ));
+    assert!(should_prefetch_startup_rate_limits(
+        /*requires_openai_auth*/ true, /*has_chatgpt_account*/ true,
+        /*managed_turn_auth*/ false,
+    ));
+}
+
 #[tokio::test]
 async fn rolling_workspace_hard_stops_invalidate_older_rate_limit_reads() -> Result<()> {
     let (mut app, _app_event_rx, _op_rx) = make_test_app_with_channels().await;

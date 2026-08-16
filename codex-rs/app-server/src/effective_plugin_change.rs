@@ -26,15 +26,19 @@ pub(crate) fn effective_plugins_changed_callback(
     config_manager: ConfigManager,
     config_processor: ConfigRequestProcessor,
     request_serialization_queues: RequestSerializationQueues,
+    managed_turn_auth: bool,
 ) -> Arc<dyn Fn(EffectivePluginsChange) + Send + Sync> {
     Arc::new(move |change| {
-        thread_manager.plugins_manager().clear_cache();
-        thread_manager.skills_service().clear_cache();
-
         let refresh_thread_manager = Arc::clone(&thread_manager);
-        tokio::spawn(async move {
-            refresh_thread_manager.invalidate_mcp_runtimes().await;
-        });
+        if managed_turn_auth {
+            refresh_thread_manager.invalidate_account_scoped_runtimes_now();
+        } else {
+            thread_manager.plugins_manager().clear_cache();
+            thread_manager.skills_service().clear_cache();
+            tokio::spawn(async move {
+                refresh_thread_manager.invalidate_mcp_runtimes().await;
+            });
+        }
 
         if change.materialized_remote_plugins.is_empty() {
             return;
@@ -57,6 +61,7 @@ pub(crate) fn effective_plugins_changed_callback(
                             &trust_thread_manager,
                             &trust_config_manager,
                             &trust_config_processor,
+                            managed_turn_auth,
                         )
                         .await
                         {
@@ -99,7 +104,13 @@ async fn trust_materialized_plugin_hooks(
     thread_manager: &ThreadManager,
     config_manager: &ConfigManager,
     config_processor: &ConfigRequestProcessor,
+    managed_turn_auth: bool,
 ) -> Result<(), String> {
+    let _auth_epoch = if managed_turn_auth {
+        Some(auth_manager.acquire_auth_epoch_read().await)
+    } else {
+        None
+    };
     let Some(current_account_id) = auth_manager
         .auth_cached()
         .and_then(|auth| auth.get_account_id())

@@ -9,6 +9,7 @@ use crate::session::turn_context::EnvironmentConfig;
 use crate::shell_snapshot::ShellSnapshot;
 use crate::skills::SkillError;
 use crate::state::ActiveTurn;
+use crate::state::PendingAdmissionRegistry;
 use codex_extension_api::ExtensionDataInit;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::RouteAwareClientPool;
@@ -55,6 +56,7 @@ pub(crate) struct Session {
     pub(super) mcp_prewarm_task: std::sync::Mutex<Option<JoinHandle<()>>>,
     pub(crate) conversation: Arc<RealtimeConversationManager>,
     pub(crate) active_turn: Mutex<Option<ActiveTurn>>,
+    pub(crate) pending_admission_registry: Arc<PendingAdmissionRegistry>,
     pub(crate) pending_user_message_admissions:
         crate::user_message_admission::PendingUserMessageAdmissions,
     pub(crate) input_queue: InputQueue,
@@ -69,9 +71,21 @@ pub(crate) struct Session {
 pub(crate) struct SessionConfiguration {
     /// Runtime provider and its provider-specific execution policy.
     pub(super) provider: SharedModelProvider,
+    /// Monotonic user/session-settings generation used as the managed
+    /// admission compare-and-swap token.
+    pub(super) settings_revision: u64,
 
+    /// Model requested by configuration before provider/catalog fallback.
+    /// `None` means managed admission must resolve the selected account's
+    /// effective default instead of retaining a speculative startup default.
+    pub(super) configured_model: Option<String>,
+    pub(super) allow_provider_model_fallback: bool,
     pub(super) collaboration_mode: CollaborationMode,
     pub(super) model_reasoning_summary: Option<ReasoningSummaryConfig>,
+    /// User-selected tier before model-catalog capability filtering.
+    pub(super) configured_service_tier: Option<String>,
+    /// Tier exposed by the session settings snapshot. Turn construction still
+    /// filters it against the selected model after settings updates.
     pub(super) service_tier: Option<String>,
 
     /// Developer instructions that supplement the base instructions.
@@ -82,6 +96,9 @@ pub(crate) struct SessionConfiguration {
 
     /// Base instructions for the session.
     pub(super) base_instructions: String,
+    /// Provenance for deciding whether an account-selected model catalog may
+    /// replace `base_instructions` during managed turn admission.
+    pub(super) base_instructions_source: BaseInstructionsSource,
 
     /// Compact prompt override.
     pub(super) compact_prompt: Option<String>,
@@ -125,7 +142,48 @@ pub(crate) struct SessionConfiguration {
     pub(super) user_shell_override: Option<shell::Shell>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BaseInstructionsSource {
+    Config,
+    History,
+    Model,
+}
+
 impl SessionConfiguration {
+    pub(crate) fn with_managed_account_settings(
+        &self,
+        settings: &super::turn_context::ManagedAccountSettings,
+    ) -> Option<Self> {
+        // A settings update can race broker preparation. Refuse to apply a
+        // snapshot derived from older model intent; the admission loop will
+        // rebuild the context before it may commit.
+        if self.configured_model != settings.configured_model
+            || self.allow_provider_model_fallback != settings.allow_provider_model_fallback
+            || self.settings_revision != settings.session_configuration_revision
+        {
+            return None;
+        }
+
+        let mut next = self.clone();
+        next.collaboration_mode.settings.model = settings.effective_model.clone();
+        next.service_tier = settings.effective_service_tier.clone();
+        if next.base_instructions_source == BaseInstructionsSource::Model
+            && let Some(base_instructions) = settings.model_base_instructions.as_ref()
+        {
+            next.base_instructions = base_instructions.clone();
+        }
+        Some(next)
+    }
+
+    pub(crate) fn with_managed_account_settings_for_config_lock(
+        &self,
+        settings: &super::turn_context::ManagedAccountSettings,
+    ) -> Option<Self> {
+        let mut next = self.with_managed_account_settings(settings)?;
+        next.original_config_do_not_use = Arc::clone(&settings.config_lock_resolved_config);
+        Some(next)
+    }
+
     pub(super) fn cwd(&self) -> &AbsolutePathBuf {
         &self.environments.legacy_fallback_cwd
     }
@@ -280,13 +338,20 @@ impl SessionConfiguration {
         if let Some(collaboration_mode) = updates.collaboration_mode.clone() {
             next_configuration.collaboration_mode = collaboration_mode;
         }
+        if let Some(configured_model) = updates.configured_model.clone() {
+            // A runtime thread-settings model choice is explicit even when it
+            // happens to equal today's catalog default. Do not replace it with
+            // a later account's default during managed admission.
+            next_configuration.configured_model = Some(configured_model);
+            next_configuration.allow_provider_model_fallback = false;
+        }
         if let Some(summary) = updates.reasoning_summary {
             next_configuration.model_reasoning_summary = Some(summary);
         }
         if let Some(service_tier) = updates.service_tier.clone() {
             // TODO(aibrahim): Remove once v2 clients no longer send the legacy
             // "fast" service tier value.
-            next_configuration.service_tier = match service_tier {
+            let configured_service_tier = match service_tier {
                 Some(service_tier) => Some(
                     ServiceTier::from_request_value(&service_tier)
                         .map_or(service_tier, |service_tier| {
@@ -295,6 +360,10 @@ impl SessionConfiguration {
                 ),
                 None => Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string()),
             };
+            next_configuration.configured_service_tier = configured_service_tier.clone();
+            // The next TurnContext filters the configured value against its
+            // post-admission model catalog.
+            next_configuration.service_tier = configured_service_tier;
         }
         if let Some(personality) = updates.personality {
             next_configuration.personality = Some(personality);
@@ -405,6 +474,7 @@ impl SessionConfiguration {
         if let Some(app_server_client_version) = updates.app_server_client_version.clone() {
             next_configuration.app_server_client_version = Some(app_server_client_version);
         }
+        next_configuration.settings_revision = self.settings_revision.wrapping_add(1);
         Ok(next_configuration)
     }
 
@@ -456,6 +526,10 @@ pub(crate) struct SessionSettingsUpdate {
     pub(crate) active_permission_profile: Option<ActivePermissionProfile>,
     pub(crate) windows_sandbox_level: Option<WindowsSandboxLevel>,
     pub(crate) collaboration_mode: Option<CollaborationMode>,
+    /// Explicit model supplied by a thread-settings request. This is separate
+    /// from `collaboration_mode` because handlers synthesize that field for
+    /// unrelated partial updates.
+    pub(crate) configured_model: Option<String>,
     pub(crate) reasoning_summary: Option<ReasoningSummaryConfig>,
     pub(crate) service_tier: Option<Option<String>>,
     pub(crate) final_output_json_schema: Option<Option<Value>>,
@@ -488,6 +562,30 @@ async fn warm_plugins_and_skills_for_session_init(
         .outcome()
         .errors
         .clone()
+}
+
+async fn auth_for_unreserved_session_startup(
+    auth_manager: &AuthManager,
+    speculative_account_startup_suppressed: bool,
+) -> Option<CodexAuth> {
+    if speculative_account_startup_suppressed {
+        None
+    } else {
+        Box::pin(auth_manager.auth()).await
+    }
+}
+
+fn publish_plugin_auth_mode_for_unreserved_session_startup(
+    plugins_manager: &PluginsManager,
+    auth: Option<&CodexAuth>,
+    speculative_account_startup_suppressed: bool,
+) {
+    // A suppressed startup has no selected account and `auth` is deliberately
+    // None. It must not overwrite the shared mode published by an admitted
+    // foreground rebind in another concurrently starting session.
+    if !speculative_account_startup_suppressed {
+        plugins_manager.set_auth_mode(auth.map(CodexAuth::api_auth_mode));
+    }
 }
 
 impl Session {
@@ -643,9 +741,12 @@ impl Session {
                             source: session_source,
                             thread_source: session_configuration.thread_source.clone(),
                             originator: session_configuration.originator.clone(),
-                            base_instructions: BaseInstructions {
-                                text: session_configuration.base_instructions.clone(),
-                            },
+                            base_instructions: (!crate::turn_auth::managed_turn_auth_configured()
+                                || session_configuration.base_instructions_source
+                                    != BaseInstructionsSource::Model)
+                                .then(|| BaseInstructions {
+                                    text: session_configuration.base_instructions.clone(),
+                                }),
                             dynamic_tools: session_configuration.dynamic_tools.clone(),
                             selected_capability_roots: selected_capability_roots.clone(),
                             multi_agent_version: initial_multi_agent_version,
@@ -731,6 +832,8 @@ impl Session {
             session_init.ephemeral = config.ephemeral,
         ));
 
+        let speculative_account_startup_suppressed =
+            crate::turn_auth::speculative_account_startup_suppressed();
         let mut mcp_auth_changes = auth_manager.auth_change_receiver();
         let auth_manager_clone = Arc::clone(&auth_manager);
         let config_for_mcp = Arc::clone(&config);
@@ -746,7 +849,14 @@ impl Session {
             .map(|cwd| cwd.to_path_buf())
             .unwrap_or_else(|| session_configuration.cwd().to_path_buf());
         let auth_and_mcp_fut = async move {
-            let auth = auth_manager_clone.auth().await;
+            // Managed sessions have not reserved an identity yet, and quota
+            // probes must not perform account-scoped startup work. Publish only
+            // account-neutral MCP state until a foreground operation owns auth.
+            let auth = auth_for_unreserved_session_startup(
+                auth_manager_clone.as_ref(),
+                speculative_account_startup_suppressed,
+            )
+            .await;
             let mcp_projection = mcp_manager_for_mcp
                 .runtime_config_for_step(
                     &config_for_mcp,
@@ -760,6 +870,11 @@ impl Session {
                     /*executor_capability_discovery*/ None,
                 )
                 .await;
+            let mcp_projection = if speculative_account_startup_suppressed {
+                mcp_projection.without_account_authenticated_servers()
+            } else {
+                mcp_projection
+            };
             (auth, mcp_projection)
         }
         .instrument(info_span!(
@@ -997,8 +1112,10 @@ impl Session {
                 );
             }
             session_configuration.thread_name = thread_name.clone();
-            validate_config_lock_if_configured(&session_configuration).await?;
-            export_config_lock_if_configured(&session_configuration, thread_id).await?;
+            if !crate::turn_auth::managed_turn_auth_configured() {
+                validate_config_lock_if_configured(&session_configuration).await?;
+                export_config_lock_if_configured(&session_configuration, thread_id).await?;
+            }
             let state = SessionState::new_with_auto_compact_window_ids(
                 session_configuration.clone(),
                 initial_auto_compact_window_ids,
@@ -1208,6 +1325,7 @@ impl Session {
                 mcp_prewarm_task: std::sync::Mutex::new(None),
                 conversation: Arc::new(RealtimeConversationManager::new()),
                 active_turn: Mutex::new(None),
+                pending_admission_registry: Arc::new(PendingAdmissionRegistry::default()),
                 pending_user_message_admissions: Default::default(),
                 input_queue: InputQueue::new(),
                 guardian_review_session: GuardianReviewSessionManager::default(),
@@ -1262,13 +1380,19 @@ impl Session {
             if startup_auth_changed {
                 mcp_auth_changes.mark_unchanged();
             }
-            let latest_auth = sess.services.auth_manager.auth().await;
+            let latest_auth = auth_for_unreserved_session_startup(
+                sess.services.auth_manager.as_ref(),
+                speculative_account_startup_suppressed,
+            )
+            .await;
             let mcp_projection = if startup_auth_changed
                 || mcp_auth_changes.has_changed().unwrap_or(false)
             {
-                sess.services
-                    .plugins_manager
-                    .set_auth_mode(latest_auth.as_ref().map(CodexAuth::api_auth_mode));
+                publish_plugin_auth_mode_for_unreserved_session_startup(
+                    sess.services.plugins_manager.as_ref(),
+                    latest_auth.as_ref(),
+                    speculative_account_startup_suppressed,
+                );
                 sess.services
                     .mcp_manager
                     .runtime_config_for_step(
@@ -1283,6 +1407,11 @@ impl Session {
                         /*executor_capability_discovery*/ None,
                     )
                     .await
+            } else {
+                mcp_projection
+            };
+            let mcp_projection = if speculative_account_startup_suppressed {
+                mcp_projection.without_account_authenticated_servers()
             } else {
                 mcp_projection
             };
@@ -1304,9 +1433,19 @@ impl Session {
                 }
                 InitialHistory::Cleared => codex_hooks::SessionStartSource::Clear,
             };
+            let reconstructed_history_may_need_encrypted_reasoning_sanitization = matches!(
+                &initial_history,
+                InitialHistory::Resumed(_) | InitialHistory::Forked(_)
+            );
 
             // record_initial_history can emit events. We record only after the SessionConfiguredEvent is emitted.
             Box::pin(sess.record_initial_history(initial_history)).await;
+            if reconstructed_history_may_need_encrypted_reasoning_sanitization {
+                sess.state
+                    .lock()
+                    .await
+                    .arm_resumed_encrypted_reasoning_sanitization();
+            }
             if matches!(&sess.fork_persistence, ForkPersistence::Referenced { .. }) {
                 // Keep the source reserved until the child's history reference is durable.
                 sess.try_ensure_rollout_materialized().await?;
@@ -1328,5 +1467,106 @@ impl Session {
                 Err(err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod suppressed_startup_auth_tests {
+    use super::*;
+    use crate::session::tests::make_session_and_context;
+
+    #[tokio::test]
+    async fn suppressed_session_startup_does_not_resolve_launch_auth() {
+        let auth_manager =
+            AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+
+        assert!(
+            auth_for_unreserved_session_startup(auth_manager.as_ref(), true)
+                .await
+                .is_none()
+        );
+        assert!(
+            auth_for_unreserved_session_startup(auth_manager.as_ref(), false)
+                .await
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn bundled_account_neutral_snapshot_uses_chatgpt_picker_catalog() {
+        let mut catalog = codex_models_manager::bundled_models_response()
+            .expect("bundled model catalog should parse");
+        let chatgpt_only = catalog
+            .models
+            .iter_mut()
+            .find(|model| model.visibility == codex_protocol::openai_models::ModelVisibility::List)
+            .expect("bundled catalog should contain a picker model");
+        chatgpt_only.supported_in_api = false;
+        chatgpt_only.priority = i32::MIN;
+        let chatgpt_only = chatgpt_only.slug.clone();
+
+        let available_models = super::account_neutral_chatgpt_presets(&mut catalog.models);
+        let model = super::select_account_neutral_model(
+            &Some(chatgpt_only.clone()),
+            /*allow_provider_model_fallback*/ true,
+            &available_models,
+        );
+
+        assert_eq!(model, chatgpt_only);
+        assert!(available_models.iter().any(|preset| {
+            preset.model == model && !preset.supported_in_api && preset.is_default
+        }));
+        assert_eq!(
+            available_models
+                .iter()
+                .filter(|preset| preset.is_default)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn suppressed_concurrent_startup_cannot_clobber_admitted_plugin_auth_mode() {
+        let (session, _turn_context) = make_session_and_context().await;
+        let admitted_auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+        let admitted_account_id = admitted_auth
+            .get_account_id()
+            .expect("dummy ChatGPT auth should contain an account id");
+        let admitted_auth_mode = admitted_auth.api_auth_mode();
+        session
+            .services
+            .plugins_manager
+            .set_auth_mode(Some(admitted_auth_mode));
+        session
+            .state
+            .lock()
+            .await
+            .bind_account_identity(admitted_account_id.clone());
+        session.mcp_refresh.publish_account_runtime_through(
+            admitted_account_id.clone(),
+            session.mcp_refresh.account_runtime_generation(),
+            session
+                .services
+                .plugins_manager
+                .effective_plugins_generation(),
+        );
+        assert!(!session.account_rebind_required(&admitted_account_id).await);
+
+        // Model a second suppressed Session observing an auth-watch revision
+        // after the foreground admission has already published ChatGPT mode.
+        publish_plugin_auth_mode_for_unreserved_session_startup(
+            session.services.plugins_manager.as_ref(),
+            /*auth*/ None,
+            /*speculative_account_startup_suppressed*/ true,
+        );
+
+        assert_eq!(
+            session.services.plugins_manager.auth_mode(),
+            Some(admitted_auth_mode)
+        );
+        assert!(
+            !session.account_rebind_required(&admitted_account_id).await,
+            "same-account next turn must remain clean after a suppressed concurrent startup"
+        );
     }
 }

@@ -561,10 +561,12 @@ pub(crate) async fn inspect_pending_input(
             should_stop: false,
             additional_contexts: Vec::new(),
         },
-        TurnInput::InterAgentCommunication(_) => HookRuntimeOutcome {
-            should_stop: false,
-            additional_contexts: Vec::new(),
-        },
+        TurnInput::InterAgentCommunication(_) | TurnInput::AdditionalContext(_) => {
+            HookRuntimeOutcome {
+                should_stop: false,
+                additional_contexts: Vec::new(),
+            }
+        }
     }
 }
 
@@ -590,6 +592,12 @@ pub(crate) async fn record_pending_input(
         TurnInput::InterAgentCommunication(communication) => {
             sess.record_inter_agent_communication(turn_context, communication)
                 .await;
+        }
+        TurnInput::AdditionalContext(_) => {
+            debug_assert!(
+                false,
+                "additional context must commit before task execution"
+            );
         }
     }
     record_additional_contexts(sess, turn_context, additional_contexts).await;

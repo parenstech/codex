@@ -85,6 +85,14 @@ pub async fn codex_plugins_enabled_for_workspace(
     auth: Option<&CodexAuth>,
     cache: Option<&WorkspaceSettingsCache>,
 ) -> anyhow::Result<bool> {
+    // Managed failover has no account reservation on App Server discovery
+    // requests. Keep workspace-controlled plugins disabled instead of reading
+    // launch-account settings or failing open on an auth/config error.
+    if let Some(enabled) =
+        managed_workspace_plugins_override(codex_core::turn_auth::managed_turn_auth_configured())
+    {
+        return Ok(enabled);
+    }
     let Some(auth) = auth else {
         return Ok(true);
     };
@@ -129,6 +137,10 @@ pub async fn codex_plugins_enabled_for_workspace(
     }
 
     Ok(codex_plugins_enabled)
+}
+
+const fn managed_workspace_plugins_override(managed_turn_auth: bool) -> Option<bool> {
+    if managed_turn_auth { Some(false) } else { None }
 }
 
 fn encode_path_segment(value: &str) -> String {

@@ -24,6 +24,7 @@ use codex_analytics::AppInvocation;
 use codex_analytics::InvocationType;
 use codex_analytics::build_track_events_context;
 use codex_config::ConfigLayerSource;
+use codex_config::McpServerAuth;
 use codex_config::types::AppToolApproval;
 use codex_config::types::ApprovalsReviewer;
 use codex_connectors::AppToolPolicy;
@@ -174,11 +175,18 @@ pub(crate) async fn handle_mcp_tool_call(
     } else {
         AppToolPolicy::default()
     };
-    let approval_mode = if server == CODEX_APPS_MCP_SERVER_NAME {
+    let managed_turn_auth = crate::turn_auth::managed_turn_auth_configured();
+    let account_scoped_server = mcp_server_is_account_scoped(prepared_call.config(), &server);
+    let configured_approval_mode = if server == CODEX_APPS_MCP_SERVER_NAME {
         app_tool_policy.approval
     } else {
         prepared_call.tool_approval_mode()
     };
+    let approval_mode = managed_account_scoped_approval_mode(
+        configured_approval_mode,
+        account_scoped_server,
+        managed_turn_auth,
+    );
 
     let connector_id = metadata.connector_id.clone();
     let connector_name = metadata.connector_name.clone();
@@ -222,11 +230,12 @@ pub(crate) async fn handle_mcp_tool_call(
     )
     .await;
 
-    let approval_policy = if prepared_call.is_selected_plugin_server() {
-        McpToolApprovalPolicy::for_selected_plugin(approval_mode)
-    } else {
-        McpToolApprovalPolicy::for_server(approval_mode)
-    };
+    let approval_policy = mcp_tool_approval_policy(
+        approval_mode,
+        prepared_call.is_selected_plugin_server(),
+        account_scoped_server,
+        managed_turn_auth,
+    );
     if let Some(decision) = maybe_request_mcp_tool_approval(
         &sess,
         step_context,
@@ -385,6 +394,13 @@ async fn handle_approved_mcp_tool_call(
     let connector_name = metadata.connector_name.as_deref();
     let server_origin = prepared_call.server_origin().map(str::to_string);
 
+    if mcp_server_is_account_scoped(prepared_call.config(), &server) {
+        // ChatGPT-authenticated MCP calls and their results are authorized to
+        // the current account even when no sediment URI appears in the
+        // transcript. Once admitted, this thread cannot move accounts.
+        sess.mark_account_scoped_remote_context().await;
+    }
+
     let start = Instant::now();
     let mut tool_input = arguments_value
         .clone()
@@ -416,6 +432,7 @@ async fn handle_approved_mcp_tool_call(
                             decision,
                             session_approval_key,
                             persistent_approval_key,
+                            policy.account_scoped,
                         )
                         .await;
                     }
@@ -1018,6 +1035,7 @@ enum McpToolApprovalDecision {
 struct McpToolApprovalPolicy {
     mode: AppToolApproval,
     allow_persistent: bool,
+    account_scoped: bool,
 }
 
 enum McpToolApprovalApplication {
@@ -1033,6 +1051,7 @@ impl McpToolApprovalPolicy {
         Self {
             mode,
             allow_persistent: true,
+            account_scoped: false,
         }
     }
 
@@ -1040,8 +1059,50 @@ impl McpToolApprovalPolicy {
         Self {
             mode,
             allow_persistent: false,
+            account_scoped: false,
         }
     }
+}
+
+fn mcp_server_is_account_scoped(config: &codex_mcp::McpConfig, server: &str) -> bool {
+    server == CODEX_APPS_MCP_SERVER_NAME
+        || config
+            .mcp_server_catalog
+            .server(server)
+            .is_some_and(|server| server.config().auth == McpServerAuth::ChatGpt)
+}
+
+fn managed_account_scoped_approval_mode(
+    approval_mode: AppToolApproval,
+    account_scoped_server: bool,
+    managed_turn_auth: bool,
+) -> AppToolApproval {
+    if managed_turn_auth && account_scoped_server && approval_mode == AppToolApproval::Approve {
+        // `approve` may have been persisted by another account in the shared
+        // config. Fall back to the normal annotation-driven policy; this turn
+        // can still remember an approval in the account-scoped session store.
+        AppToolApproval::Auto
+    } else {
+        approval_mode
+    }
+}
+
+fn mcp_tool_approval_policy(
+    approval_mode: AppToolApproval,
+    selected_plugin_server: bool,
+    account_scoped_server: bool,
+    managed_turn_auth: bool,
+) -> McpToolApprovalPolicy {
+    let mut policy = if selected_plugin_server {
+        McpToolApprovalPolicy::for_selected_plugin(approval_mode)
+    } else {
+        McpToolApprovalPolicy::for_server(approval_mode)
+    };
+    policy.account_scoped = account_scoped_server;
+    if managed_turn_auth && account_scoped_server {
+        policy.allow_persistent = false;
+    }
+    policy
 }
 
 #[derive(Clone)]
@@ -1942,9 +2003,13 @@ async fn mcp_tool_approval_is_remembered(sess: &Session, key: &McpToolApprovalKe
     matches!(store.get(key), Some(ReviewDecision::ApprovedForSession))
 }
 
-async fn remember_mcp_tool_approval(sess: &Session, key: McpToolApprovalKey) {
+async fn remember_mcp_tool_approval(sess: &Session, key: McpToolApprovalKey, account_scoped: bool) {
     let mut store = sess.services.tool_approvals.lock().await;
-    store.put(key, ReviewDecision::ApprovedForSession);
+    if account_scoped {
+        store.put_account_scoped(key, ReviewDecision::ApprovedForSession);
+    } else {
+        store.put(key, ReviewDecision::ApprovedForSession);
+    }
 }
 
 async fn apply_mcp_tool_approval_decision(
@@ -1953,18 +2018,19 @@ async fn apply_mcp_tool_approval_decision(
     decision: &McpToolApprovalDecision,
     session_approval_key: Option<McpToolApprovalKey>,
     persistent_approval_key: Option<McpToolApprovalKey>,
+    account_scoped: bool,
 ) {
     match decision {
         McpToolApprovalDecision::AcceptForSession => {
             if let Some(key) = session_approval_key {
-                remember_mcp_tool_approval(sess, key).await;
+                remember_mcp_tool_approval(sess, key, account_scoped).await;
             }
         }
         McpToolApprovalDecision::AcceptAndRemember => {
             if let Some(key) = persistent_approval_key {
-                maybe_persist_mcp_tool_approval(sess, turn_context, key).await;
+                maybe_persist_mcp_tool_approval(sess, turn_context, key, account_scoped).await;
             } else if let Some(key) = session_approval_key {
-                remember_mcp_tool_approval(sess, key).await;
+                remember_mcp_tool_approval(sess, key, account_scoped).await;
             }
         }
         McpToolApprovalDecision::Accept
@@ -1977,12 +2043,13 @@ async fn maybe_persist_mcp_tool_approval(
     sess: &Session,
     turn_context: &TurnContext,
     key: McpToolApprovalKey,
+    account_scoped: bool,
 ) {
     let tool_name = key.tool_name.clone();
 
     let persist_result = if key.server == CODEX_APPS_MCP_SERVER_NAME {
         let Some(connector_id) = key.connector_id.clone() else {
-            remember_mcp_tool_approval(sess, key).await;
+            remember_mcp_tool_approval(sess, key, account_scoped).await;
             return;
         };
         persist_codex_app_tool_approval(&turn_context.config, &connector_id, &tool_name).await
@@ -1997,12 +2064,12 @@ async fn maybe_persist_mcp_tool_approval(
             tool_name,
             "failed to persist MCP tool approval"
         );
-        remember_mcp_tool_approval(sess, key).await;
+        remember_mcp_tool_approval(sess, key, account_scoped).await;
         return;
     }
 
     sess.reload_user_config_layer().await;
-    remember_mcp_tool_approval(sess, key).await;
+    remember_mcp_tool_approval(sess, key, account_scoped).await;
 }
 
 async fn persist_codex_app_tool_approval(

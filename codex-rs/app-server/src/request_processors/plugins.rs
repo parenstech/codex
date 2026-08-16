@@ -1850,6 +1850,8 @@ impl PluginRequestProcessor {
                 /*force_refetch*/ true,
                 Arc::clone(&environment_manager),
                 self.thread_manager.mcp_manager(),
+                Arc::clone(&self.auth_manager),
+                auth.cloned(),
             ),
         );
 
@@ -1861,9 +1863,10 @@ impl PluginRequestProcessor {
                     "failed to load accessible apps after plugin install: {err:#}"
                 );
                 (
-                    connectors::list_cached_accessible_connectors_from_mcp_tools(config)
-                        .await
-                        .unwrap_or_default(),
+                    connectors::list_cached_accessible_connectors_from_mcp_tools_with_auth(
+                        config, auth,
+                    )
+                    .unwrap_or_default(),
                     false,
                 )
             }

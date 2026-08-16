@@ -183,6 +183,12 @@ impl SessionStartupPrewarmHandle {
 
 impl Session {
     pub(crate) async fn schedule_startup_prewarm(self: &Arc<Self>, base_instructions: String) {
+        if crate::turn_auth::speculative_account_startup_suppressed() {
+            // Startup either precedes broker reservation or belongs to a
+            // quota-only probe. Neither may bootstrap auth or open a Responses
+            // WebSocket speculatively.
+            return;
+        }
         if !self.services.model_client.responses_websocket_enabled() {
             // Without websocket prewarm, resolve auth once so Agent Identity bootstrap can
             // register or engage this session's bearer fallback before the first user request.

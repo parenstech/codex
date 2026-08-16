@@ -72,8 +72,10 @@ use codex_mcp::McpResourceClient;
 use codex_mcp::McpRuntime;
 use codex_mcp::McpRuntimeContext;
 use codex_mcp::McpRuntimeInput;
+use codex_models_manager::manager::ModelsManager as _;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_models_manager::manager::SharedModelsManager;
+use codex_models_manager::manager::StaticModelsManager;
 use codex_network_proxy::NetworkProxy;
 use codex_network_proxy::NetworkProxyAuditMetadata;
 use codex_network_proxy::normalize_host;
@@ -199,6 +201,7 @@ use codex_protocol::error::Result as CodexResult;
 #[cfg(test)]
 use codex_protocol::exec_output::StreamOutput;
 
+mod account_rebind;
 mod code_mode_warning;
 mod config_lock;
 pub(crate) mod context_window;
@@ -233,6 +236,7 @@ pub use self::input_queue::TurnInput;
 pub(crate) use self::input_queue::TurnInputQueue;
 use self::review::spawn_review_thread;
 use self::session::AppServerClientMetadata;
+use self::session::BaseInstructionsSource;
 use self::session::Session;
 use self::session::SessionConfiguration;
 pub(crate) use self::session::SessionSettingsUpdate;
@@ -398,6 +402,7 @@ pub(crate) struct SessionIo {
     // Shared future for the background submission loop completion so multiple
     // callers can wait for shutdown.
     pub(crate) session_loop_termination: SessionLoopTermination,
+    pub(crate) pending_admission_registry: Arc<crate::state::PendingAdmissionRegistry>,
 }
 
 pub(crate) type SessionLoopTermination = Shared<BoxFuture<'static, ()>>;
@@ -485,6 +490,62 @@ pub(crate) const INITIAL_SUBMIT_ID: &str = "";
 pub(crate) const SUBMISSION_CHANNEL_CAPACITY: usize = 512;
 const CYBER_VERIFY_URL: &str = "https://chatgpt.com/cyber";
 const CYBER_SAFETY_URL: &str = "https://developers.openai.com/codex/concepts/cyber-safety";
+
+fn account_neutral_chatgpt_presets(models: &mut [ModelInfo]) -> Vec<ModelPreset> {
+    models.sort_by_key(|model| model.priority);
+    let mut presets = ModelPreset::filter_by_auth(
+        models.iter().cloned().map(ModelPreset::from).collect(),
+        /*chatgpt_mode*/ true,
+    );
+    ModelPreset::mark_default_by_picker_visibility(&mut presets);
+    presets
+}
+
+fn select_account_neutral_model(
+    configured_model: &Option<String>,
+    allow_provider_model_fallback: bool,
+    available_models: &[ModelPreset],
+) -> String {
+    let default_model = available_models
+        .iter()
+        .find(|model| model.is_default)
+        .or_else(|| available_models.first())
+        .map(|model| model.model.clone())
+        .unwrap_or_default();
+    let requested_is_available = configured_model.as_ref().is_some_and(|requested| {
+        available_models
+            .iter()
+            .any(|model| model.model == *requested)
+    });
+    match configured_model {
+        Some(requested) if !allow_provider_model_fallback || requested_is_available => {
+            requested.clone()
+        }
+        Some(_) | None => default_model,
+    }
+}
+
+async fn bundled_account_neutral_model_snapshot(
+    configured_model: &Option<String>,
+    allow_provider_model_fallback: bool,
+    config: &Config,
+) -> (String, ModelInfo, Vec<ModelPreset>) {
+    // Managed startup has not selected an account yet. A static manager over
+    // the bundled catalog cannot read the shared on-disk cache or authenticate
+    // a request with whichever account happened to launch the process.
+    let mut catalog = codex_models_manager::bundled_models_response().unwrap_or_default();
+    let available_models = account_neutral_chatgpt_presets(&mut catalog.models);
+    let model = select_account_neutral_model(
+        configured_model,
+        allow_provider_model_fallback,
+        &available_models,
+    );
+    let manager = StaticModelsManager::new(/*auth_manager*/ None, catalog);
+    let model_info = manager
+        .get_model_info(model.as_str(), &config.to_models_manager_config())
+        .await;
+    (model, model_info, available_models)
+}
 
 impl Session {
     /// Spawn and initialize a new session.
@@ -596,50 +657,63 @@ impl Session {
         };
 
         let mut config = Arc::new(config);
-        let refresh_strategy = if session_source.is_non_root_agent() {
-            codex_models_manager::manager::RefreshStrategy::Offline
-        } else {
-            codex_models_manager::manager::RefreshStrategy::OnlineIfUncached
-        };
-        if config.model.is_none()
-            || !matches!(
-                refresh_strategy,
-                codex_models_manager::manager::RefreshStrategy::Offline
-            )
-        {
-            let _ = models_manager
-                .list_models(refresh_strategy, config.http_client_factory())
-                .await;
-        }
-        let model = models_manager
-            .get_default_model(
-                &config.model,
+        let configured_model = config.model.clone();
+        let speculative_account_startup_suppressed =
+            crate::turn_auth::speculative_account_startup_suppressed();
+        let (model, model_info) = if speculative_account_startup_suppressed {
+            // No account has been reserved yet. Use only bundled metadata so
+            // SessionConfigured and the deferred SessionMeta cannot inherit a
+            // launch account's cached/default model or instructions.
+            let (model, model_info, _available_models) = bundled_account_neutral_model_snapshot(
+                &configured_model,
                 allow_provider_model_fallback,
-                refresh_strategy,
-                config.http_client_factory(),
+                config.as_ref(),
             )
             .await;
-        if allow_provider_model_fallback
-            && let Some(requested_model) = config.model.as_ref()
-            && model != *requested_model
-        {
-            info!(
-                model_provider = %config.model_provider_id,
-                requested_model,
-                fallback_model = %model,
-                "replaced unavailable requested model with provider default"
-            );
-        }
+            (model, model_info)
+        } else {
+            let refresh_strategy = if session_source.is_non_root_agent() {
+                RefreshStrategy::Offline
+            } else {
+                RefreshStrategy::OnlineIfUncached
+            };
+            if config.model.is_none() || !matches!(refresh_strategy, RefreshStrategy::Offline) {
+                let _ = models_manager
+                    .list_models(refresh_strategy, config.http_client_factory())
+                    .await;
+            }
+            let model = models_manager
+                .get_default_model(
+                    &config.model,
+                    allow_provider_model_fallback,
+                    refresh_strategy,
+                    config.http_client_factory(),
+                )
+                .await;
+            if allow_provider_model_fallback
+                && let Some(requested_model) = config.model.as_ref()
+                && model != *requested_model
+            {
+                info!(
+                    model_provider = %config.model_provider_id,
+                    requested_model,
+                    fallback_model = %model,
+                    "replaced unavailable requested model with provider default"
+                );
+            }
+            let model_info = models_manager
+                .get_model_info(model.as_str(), &config.to_models_manager_config())
+                .await;
+            (model, model_info)
+        };
 
         // Resolve base instructions for the session. Priority order:
         // 1. config.base_instructions override
         // 2. conversation history => session_meta.base_instructions
         // 3. rendered instructions_template for current model
-        let model_info = models_manager
-            .get_model_info(model.as_str(), &config.to_models_manager_config())
-            .await;
         let configured_config = Arc::clone(&config);
-        if config.config_lock_export_dir.is_some()
+        if !speculative_account_startup_suppressed
+            && config.config_lock_export_dir.is_some()
             && config.config_lock_save_fields_resolved_from_model_catalog
         {
             self::token_budget::apply_model_defaults(Arc::make_mut(&mut config), &model_info);
@@ -650,11 +724,17 @@ impl Session {
         let history_mode = conversation_history.get_history_mode(
             requested_history_mode.unwrap_or_else(|| thread_store.default_history_mode()),
         );
-        let base_instructions = config
-            .base_instructions
-            .clone()
-            .or_else(|| conversation_history.get_base_instructions().map(|s| s.text))
-            .unwrap_or_else(|| model_info.get_model_instructions(config.personality));
+        let (base_instructions, base_instructions_source) =
+            if let Some(base_instructions) = config.base_instructions.clone() {
+                (base_instructions, BaseInstructionsSource::Config)
+            } else if let Some(base_instructions) = conversation_history.get_base_instructions() {
+                (base_instructions.text, BaseInstructionsSource::History)
+            } else {
+                (
+                    model_info.get_model_instructions(config.personality),
+                    BaseInstructionsSource::Model,
+                )
+            };
 
         // Dynamic tools are defined at thread start and persisted in rollout session metadata.
         let dynamic_tools = if dynamic_tools.is_empty() {
@@ -673,11 +753,15 @@ impl Session {
             },
         };
         let fast_mode_enabled = config.features.enabled(Feature::FastMode);
-        let initial_service_tier_warning = unsupported_service_tier_warning(
-            config.service_tier.as_deref(),
-            fast_mode_enabled,
-            &model_info,
-        );
+        let initial_service_tier_warning = (!speculative_account_startup_suppressed)
+            .then(|| {
+                unsupported_service_tier_warning(
+                    config.service_tier.as_deref(),
+                    fast_mode_enabled,
+                    &model_info,
+                )
+            })
+            .flatten();
         let service_tier =
             get_service_tier(config.service_tier.clone(), fast_mode_enabled, &model_info);
         let session_configuration = SessionConfiguration {
@@ -685,12 +769,17 @@ impl Session {
                 config.model_provider.clone(),
                 Some(Arc::clone(&auth_manager)),
             ),
+            settings_revision: 0,
+            configured_model,
+            allow_provider_model_fallback,
             collaboration_mode,
             model_reasoning_summary: config.model_reasoning_summary,
+            configured_service_tier: config.service_tier.clone(),
             service_tier,
             developer_instructions: config.developer_instructions.clone(),
             personality: config.personality,
             base_instructions,
+            base_instructions_source,
             compact_prompt: config.compact_prompt.clone(),
             approval_policy: config.permissions.approval_policy.clone(),
             approvals_reviewer: config.approvals_reviewer,
@@ -779,6 +868,7 @@ impl Session {
             rx_event,
             agent_status: agent_status_rx,
             session_loop_termination: session_loop_termination_from_handle(session_loop_handle),
+            pending_admission_registry: Arc::clone(&session.pending_admission_registry),
         };
 
         Ok((session, io))
@@ -831,6 +921,9 @@ impl SessionIo {
 
     /// Use sparingly: prefer `submit()` so submission IDs are generated consistently.
     pub(crate) async fn submit_with_id(&self, mut sub: Submission) -> CodexResult<()> {
+        if matches!(sub.op, Op::Interrupt | Op::Shutdown {}) {
+            self.pending_admission_registry.cancel_current();
+        }
         if sub.trace.is_none() {
             sub.trace = current_span_w3c_trace_context();
         }
@@ -863,6 +956,12 @@ impl SessionIo {
 
     pub(crate) async fn agent_status(&self) -> AgentStatus {
         self.agent_status.borrow().clone()
+    }
+}
+
+impl Drop for SessionIo {
+    fn drop(&mut self) {
+        self.pending_admission_registry.cancel_current();
     }
 }
 
@@ -1263,6 +1362,87 @@ impl Session {
         }
     }
 
+    /// Validate any configured lock against the account-selected settings
+    /// staged on this turn. This runs before broker commit and performs no
+    /// session mutation or lock export.
+    pub(crate) async fn validate_managed_account_settings(
+        &self,
+        turn_context: &TurnContext,
+    ) -> CodexResult<()> {
+        let Some(settings) = turn_context.managed_account_settings.as_ref() else {
+            return Ok(());
+        };
+        let selected_configuration = {
+            let state = self.state.lock().await;
+            state
+                .session_configuration
+                .with_managed_account_settings_for_config_lock(settings)
+                .ok_or_else(|| {
+                    CodexErr::InvalidRequest(
+                        "thread model settings changed during account admission; retry the turn"
+                            .to_string(),
+                    )
+                })?
+        };
+        validate_config_lock_if_configured(&selected_configuration)
+            .await
+            .map_err(|_| CodexErr::Fatal("config lock replay validation failed".to_string()))
+    }
+
+    /// Publish account-selected session defaults after broker commit. Any
+    /// observable settings correction is persisted before TurnStarted by the
+    /// managed task-start gate.
+    pub(crate) async fn commit_managed_account_settings(
+        &self,
+        turn_context: &TurnContext,
+    ) -> CodexResult<()> {
+        let Some(settings) = turn_context.managed_account_settings.as_ref() else {
+            return Ok(());
+        };
+        let (selected_configuration, settings_changed) = {
+            let mut state = self.state.lock().await;
+            let previous_model = state
+                .session_configuration
+                .collaboration_mode
+                .model()
+                .to_string();
+            let previous_service_tier = state.session_configuration.service_tier.clone();
+            let Some(selected_configuration) = state
+                .session_configuration
+                .with_managed_account_settings(settings)
+            else {
+                warn!(
+                    turn_id = %turn_context.sub_id,
+                    "thread model settings changed after managed admission validation; keeping the newer settings"
+                );
+                return Err(CodexErr::InvalidRequest(
+                    "thread model settings changed during account admission; retry the turn"
+                        .to_string(),
+                ));
+            };
+            let settings_changed = previous_model
+                != selected_configuration.collaboration_mode.model()
+                || previous_service_tier != selected_configuration.service_tier;
+            state.session_configuration = selected_configuration.clone();
+            (selected_configuration, settings_changed)
+        };
+
+        let config_lock_configuration = selected_configuration
+            .with_managed_account_settings_for_config_lock(settings)
+            .expect("selected managed settings were already provenance-validated");
+        export_config_lock_if_configured(&config_lock_configuration, self.thread_id)
+            .await
+            .map_err(|_| {
+                CodexErr::Fatal("failed to export selected-account config lock".to_string())
+            })?;
+
+        if settings_changed {
+            let event = self::handlers::thread_settings_applied_event(self).await;
+            self.send_event(turn_context, event).await;
+        }
+        Ok(())
+    }
+
     // Merges connector IDs into the session-level explicit connector selection.
     #[tracing::instrument(
         level = "trace",
@@ -1461,7 +1641,7 @@ impl Session {
             AutoCompactTokenLimitScope::BodyAfterPrefix
         ) {
             let history = self.clone_history().await;
-            let base_instructions = self.get_base_instructions().await;
+            let base_instructions = turn_context.base_instructions.clone();
             history.estimate_token_count_with_base_instructions(&base_instructions)
         } else {
             None
@@ -3811,7 +3991,7 @@ impl Session {
 
     pub(crate) async fn recompute_token_usage(&self, turn_context: &TurnContext) {
         let history = self.clone_history().await;
-        let base_instructions = self.get_base_instructions().await;
+        let base_instructions = turn_context.base_instructions.clone();
         let Some(estimated_total_tokens) =
             history.estimate_token_count_with_base_instructions(&base_instructions)
         else {
@@ -3863,6 +4043,20 @@ impl Session {
             let mut state = self.state.lock().await;
             state.set_rate_limits(new_rate_limits);
         }
+    }
+
+    pub(crate) async fn rate_limits_observation_cursor(&self) -> u64 {
+        self.state.lock().await.rate_limits_observation_cursor()
+    }
+
+    pub(crate) async fn latest_rate_limits_observation_after(
+        &self,
+        cursor: u64,
+    ) -> Option<crate::state::RateLimitObservation> {
+        self.state
+            .lock()
+            .await
+            .latest_rate_limits_observation_after(cursor)
     }
 
     pub(crate) async fn mcp_dependency_prompted(&self) -> HashSet<String> {
@@ -4008,7 +4202,7 @@ impl Session {
 
         let additional_context_input = {
             let mut state = self.state.lock().await;
-            state.additional_context.merge(additional_context)
+            state.additional_context.commit(additional_context)
         };
 
         if let Some(responsesapi_client_metadata) = responsesapi_client_metadata {
@@ -4034,6 +4228,33 @@ impl Session {
             )
             .await;
         Ok(active_turn_id.clone())
+    }
+
+    /// Commits idle-turn additional context at the same boundary as the turn
+    /// itself. Until this is called, broker refusal or admission cancellation
+    /// leaves the session snapshot untouched and the request can be retried.
+    pub(crate) async fn commit_additional_context_updates(
+        &self,
+        input: Vec<TurnInput>,
+    ) -> Vec<TurnInput> {
+        let mut committed_input = Vec::with_capacity(input.len());
+        let mut state = self.state.lock().await;
+        for item in input {
+            match item {
+                TurnInput::AdditionalContext(values) => {
+                    committed_input.extend(
+                        state
+                            .additional_context
+                            .commit(values)
+                            .into_iter()
+                            .map(ResponseItem::from)
+                            .map(TurnInput::ResponseItem),
+                    );
+                }
+                item => committed_input.push(item),
+            }
+        }
+        committed_input
     }
 
     pub(crate) async fn record_memory_citation_for_turn(&self, sub_id: &str) {

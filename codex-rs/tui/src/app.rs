@@ -1157,7 +1157,11 @@ See the Codex keymap documentation for supported actions and examples."
         // Kick off a non-blocking rate-limit prefetch so the first `/status`
         // already has data and available reset credits can be surfaced, without
         // delaying the initial frame render.
-        if requires_openai_auth && has_chatgpt_account {
+        if should_prefetch_startup_rate_limits(
+            requires_openai_auth,
+            has_chatgpt_account,
+            crate::legacy_core::turn_auth::managed_turn_auth_configured(),
+        ) {
             let reset_hint_request_id = app.chat_widget.start_rate_limit_reset_startup_check();
             app.refresh_rate_limits(
                 &app_server,
@@ -1414,6 +1418,14 @@ See the Codex keymap documentation for supported actions and examples."
         let chat_widget = self.chat_widget.as_renderable();
         render(chat_widget.desired_height(width), &chat_widget)
     }
+}
+
+const fn should_prefetch_startup_rate_limits(
+    requires_openai_auth: bool,
+    has_chatgpt_account: bool,
+    managed_turn_auth: bool,
+) -> bool {
+    requires_openai_auth && has_chatgpt_account && !managed_turn_auth
 }
 
 impl Drop for App {

@@ -65,7 +65,10 @@ pub(crate) async fn chatgpt_get_request_with_timeout<T: DeserializeOwned>(
     path: String,
     timeout: Option<Duration>,
 ) -> anyhow::Result<T> {
-    let chatgpt_base_url = &config.chatgpt_base_url;
+    anyhow::ensure!(
+        !codex_core::turn_auth::managed_turn_auth_configured(),
+        "ChatGPT request requires explicit turn-selected auth in managed failover mode"
+    );
     let auth_manager =
         AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await;
     let auth = auth_manager
@@ -81,9 +84,27 @@ pub(crate) async fn chatgpt_get_request_with_timeout<T: DeserializeOwned>(
         "ChatGPT account ID not available, please re-run `codex login`"
     );
 
+    chatgpt_get_request_with_auth_and_timeout(config, &auth, path, timeout).await
+}
+
+pub(crate) async fn chatgpt_get_request_with_auth_and_timeout<T: DeserializeOwned>(
+    config: &Config,
+    auth: &CodexAuth,
+    path: String,
+    timeout: Option<Duration>,
+) -> anyhow::Result<T> {
+    anyhow::ensure!(
+        auth.uses_codex_backend(),
+        "ChatGPT backend requests require Codex backend auth"
+    );
+    anyhow::ensure!(
+        auth.get_account_id().is_some(),
+        "ChatGPT account ID not available, please re-run `codex login`"
+    );
+
     let url = format!(
         "{}/{}",
-        chatgpt_base_url.trim_end_matches('/'),
+        config.chatgpt_base_url.trim_end_matches('/'),
         path.trim_start_matches('/')
     );
 

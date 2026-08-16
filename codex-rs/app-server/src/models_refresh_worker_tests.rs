@@ -95,3 +95,24 @@ async fn refreshes_immediately_periodically_and_stops_when_dropped() {
 
     assert_eq!(endpoint.fetch_count.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn disabled_worker_does_not_fetch_models() {
+    let codex_home = tempdir().expect("temp dir");
+    let endpoint = TestModelsEndpoint::new();
+    let models_manager: SharedModelsManager = Arc::new(OpenAiModelsManager::new(
+        codex_home.path().to_path_buf(),
+        endpoint.clone(),
+        /*auth_manager*/ None,
+    ));
+    let worker = spawn_if_enabled(
+        &models_manager,
+        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        false,
+    );
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(worker);
+
+    assert_eq!(endpoint.fetch_count.load(Ordering::SeqCst), 0);
+}

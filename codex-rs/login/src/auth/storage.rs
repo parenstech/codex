@@ -11,7 +11,11 @@ use std::fs::OpenOptions;
 use std::io::Read;
 use std::io::Write;
 #[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -151,6 +155,219 @@ pub(super) fn get_auth_file(codex_home: &Path) -> PathBuf {
     codex_home.join("auth.json")
 }
 
+const AUTH_STORAGE_LOCK_FILE: &str = ".auth.json.lock";
+
+// `O_NOFOLLOW` is ABI-specific. These values cover Codex's supported Unix
+// desktop/server targets without adding a new direct libc dependency solely
+// for one flag.
+#[cfg(all(
+    unix,
+    any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        ),
+        all(
+            target_os = "android",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ),
+        any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ),
+        any(target_os = "solaris", target_os = "illumos")
+    )
+))]
+const AUTH_LOCK_NOFOLLOW_FLAG: i32 = if cfg!(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)) {
+    0x100
+} else {
+    0x20000
+};
+
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const AUTH_LOCK_NOFOLLOW_FLAG: i32 = 0x8000;
+
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ),
+        all(
+            target_os = "android",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64"
+            )
+        ),
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "solaris",
+        target_os = "illumos"
+    ))
+))]
+const AUTH_LOCK_NOFOLLOW_FLAG: i32 = 0;
+
+#[cfg(unix)]
+fn open_auth_lock_file(lock_path: &Path) -> std::io::Result<File> {
+    if AUTH_LOCK_NOFOLLOW_FLAG == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "secure auth lock files are unsupported on this Unix target",
+        ));
+    }
+    for _ in 0..4 {
+        let mut create = OpenOptions::new();
+        create
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(AUTH_LOCK_NOFOLLOW_FLAG);
+        match create.open(lock_path) {
+            Ok(file) => {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                return Ok(file);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+
+        let mut existing = OpenOptions::new();
+        existing
+            .read(true)
+            .write(true)
+            .custom_flags(AUTH_LOCK_NOFOLLOW_FLAG);
+        match existing.open(lock_path) {
+            Ok(file) => return Ok(file),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "auth lock file changed repeatedly while opening",
+    ))
+}
+
+#[cfg(not(unix))]
+fn open_auth_lock_file(lock_path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    options.open(lock_path)
+}
+
+#[cfg(unix)]
+fn validate_auth_lock_file(auth_home: &Path, lock_path: &Path, file: &File) -> std::io::Result<()> {
+    let file_metadata = file.metadata()?;
+    let path_metadata = std::fs::symlink_metadata(lock_path)?;
+    let home_metadata = std::fs::metadata(auth_home)?;
+    if !home_metadata.is_dir()
+        || !file_metadata.file_type().is_file()
+        || path_metadata.file_type().is_symlink()
+        || !path_metadata.file_type().is_file()
+        || file_metadata.dev() != path_metadata.dev()
+        || file_metadata.ino() != path_metadata.ino()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "auth lock path is not the opened regular file",
+        ));
+    }
+    if file_metadata.nlink() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "auth lock file must have exactly one link",
+        ));
+    }
+    if file_metadata.uid() != home_metadata.uid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "auth lock file owner does not match the credential home owner",
+        ));
+    }
+    if file_metadata.mode() & 0o7777 != 0o600 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "auth lock file permissions must be 0600",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_auth_lock_file(
+    _auth_home: &Path,
+    lock_path: &Path,
+    file: &File,
+) -> std::io::Result<()> {
+    let path_metadata = std::fs::symlink_metadata(lock_path)?;
+    if !file.metadata()?.is_file()
+        || path_metadata.file_type().is_symlink()
+        || !path_metadata.is_file()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "auth lock path is not a regular file",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn lock_auth_home(auth_home: &Path) -> std::io::Result<File> {
+    std::fs::create_dir_all(auth_home)?;
+    let lock_path = auth_home.join(AUTH_STORAGE_LOCK_FILE);
+    let file = open_auth_lock_file(&lock_path)?;
+    validate_auth_lock_file(auth_home, &lock_path, &file)?;
+    file.lock()?;
+    // Revalidate after acquisition so a path replacement while waiting cannot
+    // split cooperating writers across different lock-file inodes.
+    validate_auth_lock_file(auth_home, &lock_path, &file)?;
+    Ok(file)
+}
+
 pub(super) fn delete_file_if_exists(codex_home: &Path) -> std::io::Result<bool> {
     let auth_file = get_auth_file(codex_home);
     match std::fs::remove_file(&auth_file) {
@@ -163,7 +380,57 @@ pub(super) fn delete_file_if_exists(codex_home: &Path) -> std::io::Result<bool> 
 pub(super) trait AuthStorageBackend: Debug + Send + Sync {
     fn load(&self) -> std::io::Result<Option<AuthDotJson>>;
     fn save(&self, auth: &AuthDotJson) -> std::io::Result<()>;
+    /// Replaces the stored payload atomically when the backend is file-based.
+    /// Other backends already publish one complete value per save operation.
+    fn save_atomic(&self, auth: &AuthDotJson) -> std::io::Result<()> {
+        self.save(auth)
+    }
+    fn auth_home(&self) -> Option<&Path> {
+        None
+    }
+    /// Replaces one exact auth snapshot while holding the stable per-home
+    /// cross-process credential lock.
+    fn compare_and_swap(
+        &self,
+        expected_auth: Option<&AuthDotJson>,
+        new_auth: &AuthDotJson,
+    ) -> std::io::Result<bool> {
+        let _storage_lock = self.auth_home().map(lock_auth_home).transpose()?;
+        let current = self.load()?;
+        if current.as_ref() != expected_auth {
+            return Ok(false);
+        }
+        self.save_atomic(new_auth)?;
+        Ok(true)
+    }
+    /// Updates only token-bearing fields when the credential snapshot used by
+    /// a refresh request is still current. Metadata-only changes are merged.
+    fn update_tokens_if_unchanged(
+        &self,
+        expected_auth: &AuthDotJson,
+        refreshed_auth: &AuthDotJson,
+    ) -> std::io::Result<bool> {
+        let _storage_lock = self.auth_home().map(lock_auth_home).transpose()?;
+        let Some(mut current) = self.load()? else {
+            return Ok(false);
+        };
+        if !same_credential_source(&current, expected_auth) {
+            return Ok(false);
+        }
+        current.tokens = refreshed_auth.tokens.clone();
+        current.last_refresh = refreshed_auth.last_refresh;
+        self.save_atomic(&current)?;
+        Ok(true)
+    }
     fn delete(&self) -> std::io::Result<bool>;
+}
+
+pub(super) fn same_credential_source(a: &AuthDotJson, b: &AuthDotJson) -> bool {
+    a.auth_mode == b.auth_mode
+        && a.openai_api_key == b.openai_api_key
+        && a.tokens == b.tokens
+        && a.personal_access_token == b.personal_access_token
+        && a.bedrock_api_key == b.bedrock_api_key
 }
 
 #[derive(Clone, Debug)]
@@ -186,6 +453,30 @@ impl FileAuthStorage {
 
         Ok(auth_dot_json)
     }
+
+    fn save_atomic_impl(&self, auth_dot_json: &AuthDotJson) -> std::io::Result<()> {
+        let auth_file = get_auth_file(&self.codex_home);
+        let parent = auth_file
+            .parent()
+            .ok_or_else(|| std::io::Error::other("auth file has no parent directory"))?;
+        std::fs::create_dir_all(parent)?;
+
+        let json_data = serde_json::to_string_pretty(auth_dot_json)?;
+        let mut temp_file = tempfile::NamedTempFile::new_in(parent)?;
+        #[cfg(unix)]
+        {
+            temp_file
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        temp_file.write_all(json_data.as_bytes())?;
+        temp_file.as_file().sync_all()?;
+        let persisted = temp_file.persist(&auth_file).map_err(|err| err.error)?;
+        drop(persisted);
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    }
 }
 
 impl AuthStorageBackend for FileAuthStorage {
@@ -200,22 +491,15 @@ impl AuthStorageBackend for FileAuthStorage {
     }
 
     fn save(&self, auth_dot_json: &AuthDotJson) -> std::io::Result<()> {
-        let auth_file = get_auth_file(&self.codex_home);
+        self.save_atomic_impl(auth_dot_json)
+    }
 
-        if let Some(parent) = auth_file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json_data = serde_json::to_string_pretty(auth_dot_json)?;
-        let mut options = OpenOptions::new();
-        options.truncate(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            options.mode(0o600);
-        }
-        let mut file = options.open(auth_file)?;
-        file.write_all(json_data.as_bytes())?;
-        file.flush()?;
-        Ok(())
+    fn save_atomic(&self, auth_dot_json: &AuthDotJson) -> std::io::Result<()> {
+        self.save_atomic_impl(auth_dot_json)
+    }
+
+    fn auth_home(&self) -> Option<&Path> {
+        Some(&self.codex_home)
     }
 
     fn delete(&self) -> std::io::Result<bool> {
@@ -305,6 +589,10 @@ impl AuthStorageBackend for DirectKeyringAuthStorage {
         Ok(())
     }
 
+    fn auth_home(&self) -> Option<&Path> {
+        Some(&self.codex_home)
+    }
+
     fn delete(&self) -> std::io::Result<bool> {
         let key = compute_store_key(&self.codex_home)?;
         let keyring_removed = self
@@ -386,6 +674,10 @@ impl AuthStorageBackend for SecretsKeyringAuthStorage {
         Ok(())
     }
 
+    fn auth_home(&self) -> Option<&Path> {
+        Some(&self.codex_home)
+    }
+
     fn delete(&self) -> std::io::Result<bool> {
         let keyring_removed = self
             .secrets_manager
@@ -446,6 +738,20 @@ impl AuthStorageBackend for AutoAuthStorage {
         }
     }
 
+    fn save_atomic(&self, auth: &AuthDotJson) -> std::io::Result<()> {
+        match self.keyring_storage.save_atomic(auth) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                warn!("failed to save auth to keyring, falling back to file storage: {err}");
+                self.file_storage.save_atomic(auth)
+            }
+        }
+    }
+
+    fn auth_home(&self) -> Option<&Path> {
+        Some(&self.file_storage.codex_home)
+    }
+
     fn delete(&self) -> std::io::Result<bool> {
         // Keyring storage will delete from disk as well
         self.keyring_storage.delete()
@@ -487,6 +793,38 @@ impl AuthStorageBackend for EphemeralAuthStorage {
         self.with_store(|store, key| {
             store.insert(key, auth.clone());
             Ok(())
+        })
+    }
+
+    fn compare_and_swap(
+        &self,
+        expected_auth: Option<&AuthDotJson>,
+        new_auth: &AuthDotJson,
+    ) -> std::io::Result<bool> {
+        self.with_store(|store, key| {
+            if store.get(&key) != expected_auth {
+                return Ok(false);
+            }
+            store.insert(key, new_auth.clone());
+            Ok(true)
+        })
+    }
+
+    fn update_tokens_if_unchanged(
+        &self,
+        expected_auth: &AuthDotJson,
+        refreshed_auth: &AuthDotJson,
+    ) -> std::io::Result<bool> {
+        self.with_store(|store, key| {
+            let Some(current) = store.get_mut(&key) else {
+                return Ok(false);
+            };
+            if !same_credential_source(current, expected_auth) {
+                return Ok(false);
+            }
+            current.tokens = refreshed_auth.tokens.clone();
+            current.last_refresh = refreshed_auth.last_refresh;
+            Ok(true)
         })
     }
 

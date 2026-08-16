@@ -31,6 +31,7 @@ use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::protocol::SessionSource;
 use once_cell::sync::Lazy;
 
+use crate::ModelClient;
 use crate::ThreadManager;
 use crate::config::Config;
 use crate::responses_metadata::CodexResponsesMetadata;
@@ -155,6 +156,14 @@ pub fn models_manager_with_provider(
 
 pub fn default_http_client_factory() -> HttpClientFactory {
     HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault)
+}
+
+pub fn with_managed_request_history_sanitization(client: ModelClient) -> ModelClient {
+    client.with_managed_request_history_sanitization_for_tests()
+}
+
+pub fn mark_cross_account_request_history(client: &ModelClient, account_id: &str) {
+    client.mark_cross_account_request_history(account_id);
 }
 
 pub fn get_model_offline(model: Option<&str>) -> String {

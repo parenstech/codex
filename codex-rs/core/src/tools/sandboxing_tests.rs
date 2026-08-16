@@ -12,8 +12,46 @@ use codex_sandboxing::SandboxType;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use pretty_assertions::assert_eq;
+use serde::Serialize;
 use serde_json::json;
 use std::collections::HashMap;
+
+#[test]
+fn approval_store_clear_account_scoped_preserves_local_decisions() {
+    #[derive(Serialize)]
+    struct Key<'a> {
+        server: &'a str,
+        tool: &'a str,
+    }
+
+    let account_scoped_key = Key {
+        server: "apps",
+        tool: "calendar.create_event",
+    };
+    let local_key = Key {
+        server: "local-files",
+        tool: "read",
+    };
+    let mut store = ApprovalStore::default();
+    store.put_account_scoped(&account_scoped_key, ReviewDecision::ApprovedForSession);
+    store.put(&local_key, ReviewDecision::ApprovedForSession);
+    assert_eq!(
+        store.get(&account_scoped_key),
+        Some(ReviewDecision::ApprovedForSession)
+    );
+    assert_eq!(
+        store.get(&local_key),
+        Some(ReviewDecision::ApprovedForSession)
+    );
+
+    store.clear_account_scoped();
+
+    assert_eq!(store.get(&account_scoped_key), None);
+    assert_eq!(
+        store.get(&local_key),
+        Some(ReviewDecision::ApprovedForSession)
+    );
+}
 
 #[test]
 fn bash_permission_request_payload_omits_missing_description() {

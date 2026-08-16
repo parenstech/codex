@@ -1664,6 +1664,136 @@ async fn tool_catalog_cache_sanitizes_tools_and_tracks_environment_generation() 
     assert!(!first_context.has_tools());
 }
 
+#[tokio::test]
+async fn runtime_chatgpt_auth_does_not_reuse_generic_tool_catalog_across_accounts()
+-> anyhow::Result<()> {
+    let codex_home = tempdir()?;
+    let runtime_context = McpRuntimeContext::new(
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+        codex_home.path().to_path_buf(),
+    );
+    let mut account_config: McpServerConfig =
+        serde_json::from_value(serde_json::json!({ "command": "account-scoped-mcp" }))?;
+    account_config.auth = McpServerAuth::ChatGpt;
+    let account_cache = McpToolCatalogCache::default();
+    let local_environment = runtime_context
+        .resolve_server_environment("account-scoped", &account_config)
+        .expect("resolve local environment")
+        .expect("local environment");
+    let account_a_cache_context = account_cache
+        .context(
+            "account-scoped",
+            &account_config,
+            &runtime_context,
+            Some(&local_environment),
+            &ElicitationCapability::default(),
+            &ClientMcpExtensions::default(),
+        )
+        .expect("generic tool catalog cache context");
+    account_a_cache_context.publish_if_newest(
+        account_a_cache_context.begin_fetch(),
+        &[create_test_tool("account-scoped", "account_a_only")],
+    );
+
+    let neutral_config: McpServerConfig =
+        serde_json::from_value(serde_json::json!({ "command": "neutral-mcp" }))?;
+    let neutral_cache = McpToolCatalogCache::default();
+    let neutral_cache_context = neutral_cache
+        .context(
+            "neutral",
+            &neutral_config,
+            &runtime_context,
+            Some(&local_environment),
+            &ElicitationCapability::default(),
+            &ClientMcpExtensions::default(),
+        )
+        .expect("account-neutral tool catalog cache context");
+    neutral_cache_context.publish_if_newest(
+        neutral_cache_context.begin_fetch(),
+        &[create_test_tool("neutral", "cached")],
+    );
+
+    let cases = [
+        (
+            "account-a",
+            "account-scoped",
+            account_config.clone(),
+            account_cache.clone(),
+            false,
+        ),
+        (
+            "account-b",
+            "account-scoped",
+            account_config,
+            account_cache,
+            false,
+        ),
+        (
+            "account-neutral",
+            "neutral",
+            neutral_config,
+            neutral_cache,
+            true,
+        ),
+    ];
+    for (account_id, server_name, server_config, tool_catalog_cache, expects_cached_tools) in cases
+    {
+        let auth = CodexAuth::from_external_chatgpt_tokens(
+            "e30.e30.c2ln",
+            account_id,
+            /*chatgpt_plan_type*/ None,
+        )?;
+        let startup_cancellation_token = CancellationToken::new();
+        startup_cancellation_token.cancel();
+        let manager = McpConnectionSet::new(
+            /*previous*/ None,
+            McpPublicationGate::already_published(),
+            McpRuntimeInput {
+                config: Arc::new(crate::mcp::tests::test_mcp_config(
+                    codex_home.path().to_path_buf(),
+                )),
+                plugins_available: false,
+                ready_selected_capability_roots: Vec::new(),
+                mcp_servers: HashMap::from([(
+                    server_name.to_string(),
+                    EffectiveMcpServer::configured(server_config),
+                )]),
+                submit_id: "account-cache-isolation-test".to_string(),
+                tx_event: None,
+                startup_cancellation_token,
+                runtime_context: runtime_context.clone(),
+                codex_apps_tools_cache: ConnectorRuntimeManager::default(),
+                tool_catalog_cache,
+                codex_apps_tools_cache_key: ConnectorRuntimeContextKey::personal(
+                    Some(account_id.to_string()),
+                    /*chatgpt_user_id*/ None,
+                ),
+                client_mcp_extensions: ClientMcpExtensions::default(),
+                auth: Some(auth),
+                codex_apps_auth_manager: None,
+                elicitation_reviewer: None,
+                elicitation_lifecycle: None,
+            },
+            ElicitationRequestRouter::default(),
+        )
+        .await;
+        let client = manager.test_client(server_name);
+
+        assert_eq!(
+            client.tool_catalog_cache_context.is_some(),
+            expects_cached_tools,
+            "{account_id} generic tool catalog cache eligibility"
+        );
+        assert_eq!(
+            client.has_cached_tools(),
+            expects_cached_tools,
+            "{account_id} generic cached tool visibility"
+        );
+    }
+
+    Ok(())
+}
+
 #[test]
 fn tool_catalog_cache_bypasses_remote_sourced_environment_variables() {
     let cache = McpToolCatalogCache::default();

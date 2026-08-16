@@ -278,12 +278,15 @@ async fn start_app_server_for_archive_command(
         launch_loader_overrides.user_config_profile = Some(profile_v2.clone());
     }
 
-    let reuse_implicit_local_daemon = super::can_reuse_implicit_local_daemon(
-        &cli_kv_overrides,
-        &launch_loader_overrides,
-        strict_config,
-        cli.bypass_hook_trust || cli.psp,
-    );
+    let speculative_account_startup_suppressed =
+        crate::legacy_core::turn_auth::speculative_account_startup_suppressed();
+    let reuse_implicit_local_daemon = !speculative_account_startup_suppressed
+        && super::can_reuse_implicit_local_daemon(
+            &cli_kv_overrides,
+            &launch_loader_overrides,
+            strict_config,
+            cli.bypass_hook_trust || cli.psp,
+        );
     let default_daemon = if explicit_remote_endpoint.is_none() && reuse_implicit_local_daemon {
         super::maybe_probe_default_daemon_socket(codex_home.as_path()).await
     } else {
@@ -293,7 +296,8 @@ async fn start_app_server_for_archive_command(
         explicit_remote_endpoint,
         default_daemon,
         reuse_implicit_local_daemon,
-    );
+        speculative_account_startup_suppressed,
+    )?;
     let remote_cwd_override = cli
         .cwd
         .clone()
@@ -337,12 +341,18 @@ async fn start_app_server_for_archive_command(
     .await
     .wrap_err("failed to load config.toml")?;
     let config_toml = &bootstrap_config.config_toml;
-    let cloud_config_bundle = cloud_config_bundle_loader_for_storage(
-        app_server_target.auth_config_for_cloud_loader(bootstrap_auth_config(
-            codex_home.as_path(),
-            &bootstrap_config,
-        )?),
-        /*enable_codex_api_key_env*/ false,
+    let cloud_loader_auth_config = app_server_target.auth_config_for_cloud_loader(
+        bootstrap_auth_config(codex_home.as_path(), &bootstrap_config)?,
+    );
+    let cloud_config_bundle = super::cloud_config_bundle_for_startup(
+        speculative_account_startup_suppressed,
+        move || async move {
+            cloud_config_bundle_loader_for_storage(
+                cloud_loader_auth_config,
+                /*enable_codex_api_key_env*/ false,
+            )
+            .await
+        },
     )
     .await;
 

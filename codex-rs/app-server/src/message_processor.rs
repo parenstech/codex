@@ -50,6 +50,9 @@ use crate::transport::AppServerTransport;
 use crate::transport::RemoteControlHandle;
 use codex_analytics::AnalyticsEventsClient;
 use codex_analytics::AppServerRpcTransport;
+use codex_app_server_protocol::AppsInstalledResponse;
+use codex_app_server_protocol::AppsListResponse;
+use codex_app_server_protocol::AppsReadResponse;
 use codex_app_server_protocol::ClientNotification;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ClientResponsePayload;
@@ -60,6 +63,9 @@ use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::JSONRPCNotification;
 use codex_app_server_protocol::JSONRPCRequest;
 use codex_app_server_protocol::JSONRPCResponse;
+use codex_app_server_protocol::ListMcpServerStatusResponse;
+use codex_app_server_protocol::PluginInstalledResponse;
+use codex_app_server_protocol::PluginListResponse;
 use codex_app_server_protocol::experimental_required_message;
 use codex_arg0::Arg0DispatchPaths;
 use codex_chatgpt::workspace_settings;
@@ -306,8 +312,23 @@ impl MessageProcessor {
             }
         });
         let models_manager = thread_manager.get_models_manager();
-        let models_refresh_worker =
-            crate::models_refresh_worker::spawn(&models_manager, config.http_client_factory());
+        let managed_turn_auth = codex_core::turn_auth::managed_turn_auth_configured();
+        let quota_probe = codex_core::turn_auth::quota_probe_configured();
+        let speculative_account_startup_suppressed =
+            codex_core::turn_auth::speculative_account_startup_suppressed();
+        if speculative_account_startup_suppressed {
+            // ThreadManager is constructed from the launch AuthManager. Do not
+            // let that unreserved account select a curated marketplace or
+            // influence local plugin projection before foreground admission.
+            thread_manager.plugins_manager().set_auth_mode(None);
+        }
+        let account_scoped_startup_workers_enabled =
+            account_scoped_startup_workers_enabled(speculative_account_startup_suppressed);
+        let models_refresh_worker = crate::models_refresh_worker::spawn_if_enabled(
+            &models_manager,
+            config.http_client_factory(),
+            account_scoped_startup_workers_enabled,
+        );
         thread_manager
             .plugins_manager()
             .set_analytics_events_client(analytics_events_client.clone());
@@ -338,6 +359,7 @@ impl MessageProcessor {
                 config_manager.clone(),
                 config_processor.clone(),
                 request_serialization_queues.clone(),
+                managed_turn_auth,
             );
         let account_processor = AccountRequestProcessor::new(
             auth_manager.clone(),
@@ -345,6 +367,7 @@ impl MessageProcessor {
             outgoing.clone(),
             Arc::clone(&config),
             config_manager.clone(),
+            managed_turn_auth,
         );
         let apps_processor = AppsRequestProcessor::new(
             auth_manager.clone(),
@@ -456,13 +479,25 @@ impl MessageProcessor {
             // Keep plugin startup warmups aligned at app-server startup.
             let on_effective_plugins_changed =
                 plugin_processor.effective_plugins_changed_callback();
-            thread_manager
-                .plugins_manager()
-                .maybe_start_plugin_startup_tasks_for_config(
-                    &config.plugins_config_input(),
-                    auth_manager,
-                    Some(on_effective_plugins_changed),
-                );
+            let plugins_manager = thread_manager.plugins_manager();
+            match plugin_warmup_plan(managed_turn_auth, quota_probe) {
+                PluginWarmupPlan::All => {
+                    plugins_manager.maybe_start_plugin_startup_tasks_for_config(
+                        &config.plugins_config_input(),
+                        auth_manager,
+                        Some(on_effective_plugins_changed),
+                    );
+                }
+                PluginWarmupPlan::AccountNeutral => {
+                    plugins_manager.maybe_start_account_neutral_plugin_startup_tasks_for_config(
+                        &config.plugins_config_input(),
+                        Some(on_effective_plugins_changed),
+                    );
+                }
+                // A quota-only process must make no plugin network requests,
+                // including nominally account-neutral marketplace maintenance.
+                PluginWarmupPlan::Suppressed => {}
+            }
         }
         let external_agent_config_processor =
             ExternalAgentConfigRequestProcessor::new(ExternalAgentConfigRequestProcessorArgs {
@@ -517,8 +552,14 @@ impl MessageProcessor {
         }
     }
 
-    pub(crate) fn clear_runtime_references(&self) {
-        self.account_processor.clear_external_auth();
+    pub(crate) async fn clear_runtime_references(&self, account_leases_released: bool) {
+        if account_leases_released {
+            self.account_processor.clear_external_auth().await;
+        } else {
+            tracing::warn!(
+                "skipping external auth clear because account-scoped tasks did not finish shutdown"
+            );
+        }
         self.apps_processor.shutdown();
         self.models_refresh_worker.shutdown();
         self.skills_watcher.shutdown();
@@ -709,8 +750,8 @@ impl MessageProcessor {
         self.thread_processor.clear_all_thread_listeners().await;
     }
 
-    pub(crate) async fn shutdown_threads(&self) {
-        self.thread_processor.shutdown_threads().await;
+    pub(crate) async fn shutdown_threads(&self) -> bool {
+        self.thread_processor.shutdown_threads().await
     }
 
     pub(crate) async fn connection_closed(
@@ -718,6 +759,11 @@ impl MessageProcessor {
         connection_id: ConnectionId,
         session_state: &ConnectionSessionState,
     ) {
+        // Detach the connection first so a managed turn admission is cancelled
+        // immediately when this was the last owner. Waiting for ordinary RPC
+        // drain can be as long as the broker timeout and would let the turn
+        // start after its requester disappeared.
+        self.thread_processor.connection_closed(connection_id).await;
         if timeout(
             CONNECTION_RPC_DRAIN_TIMEOUT,
             session_state.rpc_gate.shutdown(),
@@ -739,7 +785,6 @@ impl MessageProcessor {
         self.process_exec_processor
             .connection_closed(connection_id)
             .await;
-        self.thread_processor.connection_closed(connection_id).await;
     }
 
     pub(crate) fn subscribe_running_assistant_turn_count(&self) -> watch::Receiver<usize> {
@@ -884,6 +929,53 @@ impl MessageProcessor {
             connection_id,
             request_id: codex_request.id().clone(),
         };
+
+        match managed_pre_admission_rpc_policy_for_request(
+            codex_core::turn_auth::managed_turn_auth_configured(),
+            &codex_request,
+        ) {
+            ManagedPreAdmissionRpcPolicy::Normal => {}
+            ManagedPreAdmissionRpcPolicy::AccountNeutralEmpty => {
+                let response = managed_account_neutral_empty_response(codex_request);
+                self.outgoing
+                    .send_response_as(request_id.clone(), response)
+                    .await;
+                return Ok(());
+            }
+            ManagedPreAdmissionRpcPolicy::BundledModels => {
+                let ClientRequest::ModelList { params, .. } = codex_request else {
+                    unreachable!("only model/list uses the bundled-model policy");
+                };
+                let result = self
+                    .catalog_processor
+                    .model_list_account_neutral(params)
+                    .await;
+                match result {
+                    Ok(Some(response)) => {
+                        self.outgoing
+                            .send_response_as(request_id.clone(), response)
+                            .await;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.outgoing.send_error(request_id.clone(), error).await;
+                    }
+                }
+                return Ok(());
+            }
+            ManagedPreAdmissionRpcPolicy::Deferred => {
+                self.outgoing
+                    .send_error(
+                        request_id.clone(),
+                        invalid_request(format!(
+                            "{} is deferred while managed account failover is enabled because it has no turn-scoped account reservation",
+                            codex_request.method_name()
+                        )),
+                    )
+                    .await;
+                return Ok(());
+            }
+        }
 
         let result: Result<Option<ClientResponsePayload>, JSONRPCErrorError> = match codex_request {
             ClientRequest::Initialize { .. } => {
@@ -1487,6 +1579,319 @@ impl MessageProcessor {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ManagedPreAdmissionRpcPolicy {
+    Normal,
+    AccountNeutralEmpty,
+    BundledModels,
+    Deferred,
+}
+
+fn managed_pre_admission_rpc_policy(
+    managed_turn_auth: bool,
+    method: &str,
+) -> ManagedPreAdmissionRpcPolicy {
+    if !managed_turn_auth {
+        return ManagedPreAdmissionRpcPolicy::Normal;
+    }
+    match method {
+        "app/read"
+        | "app/list"
+        | "app/installed"
+        | "plugin/list"
+        | "plugin/search"
+        | "plugin/installed"
+        | "mcpServerStatus/list" => ManagedPreAdmissionRpcPolicy::AccountNeutralEmpty,
+        "model/list" => ManagedPreAdmissionRpcPolicy::BundledModels,
+        "config/mcpServer/reload"
+        | "account/login/start"
+        | "account/login/cancel"
+        | "account/logout"
+        | "account/rateLimits/read"
+        | "account/rateLimitResetCredit/consume"
+        | "account/usage/read"
+        | "account/workspaceMessages/read"
+        | "account/sendAddCreditsNudgeEmail"
+        | "account/chatgptAuthTokens/refresh"
+        | "skills/list"
+        | "hooks/list"
+        | "feedback/upload"
+        | "thread/realtime/start" => ManagedPreAdmissionRpcPolicy::Deferred,
+        _ if method.starts_with("app/")
+            || method.starts_with("plugin/")
+            || method.starts_with("mcpServer/")
+            || method.starts_with("externalAgentConfig/import")
+            || method.starts_with("remoteControl/") =>
+        {
+            ManagedPreAdmissionRpcPolicy::Deferred
+        }
+        _ => ManagedPreAdmissionRpcPolicy::Normal,
+    }
+}
+
+fn managed_pre_admission_rpc_policy_for_request(
+    managed_turn_auth: bool,
+    request: &ClientRequest,
+) -> ManagedPreAdmissionRpcPolicy {
+    if managed_turn_auth {
+        match request {
+            ClientRequest::GetAccount { params, .. } if params.refresh_token => {
+                return ManagedPreAdmissionRpcPolicy::Deferred;
+            }
+            ClientRequest::GetAuthStatus { params, .. }
+                if params.refresh_token.unwrap_or(false)
+                    || params.include_token.unwrap_or(false) =>
+            {
+                return ManagedPreAdmissionRpcPolicy::Deferred;
+            }
+            _ => {}
+        }
+    }
+    managed_pre_admission_rpc_policy(managed_turn_auth, request.method_name())
+}
+
+fn managed_account_neutral_empty_response(request: ClientRequest) -> ClientResponsePayload {
+    match request {
+        ClientRequest::AppsRead { params, .. } => AppsReadResponse {
+            apps: Vec::new(),
+            missing_app_ids: params.app_ids,
+        }
+        .into(),
+        ClientRequest::AppsList { .. } => AppsListResponse {
+            data: Vec::new(),
+            next_cursor: None,
+        }
+        .into(),
+        ClientRequest::AppsInstalled { .. } => AppsInstalledResponse { apps: Vec::new() }.into(),
+        ClientRequest::PluginList { .. } => PluginListResponse {
+            marketplaces: Vec::new(),
+            marketplace_load_errors: Vec::new(),
+            featured_plugin_ids: Vec::new(),
+        }
+        .into(),
+        ClientRequest::PluginSearch { .. } => codex_app_server_protocol::PluginSearchResponse {
+            data: Vec::new(),
+            next_cursor: None,
+        }
+        .into(),
+        ClientRequest::PluginInstalled { .. } => PluginInstalledResponse {
+            marketplaces: Vec::new(),
+            marketplace_load_errors: Vec::new(),
+        }
+        .into(),
+        ClientRequest::McpServerStatusList { .. } => ListMcpServerStatusResponse {
+            data: Vec::new(),
+            next_cursor: None,
+        }
+        .into(),
+        _ => unreachable!("only account-neutral discovery requests use the empty policy"),
+    }
+}
+
+const fn account_scoped_startup_workers_enabled(
+    speculative_account_startup_suppressed: bool,
+) -> bool {
+    !speculative_account_startup_suppressed
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum PluginWarmupPlan {
+    All,
+    AccountNeutral,
+    Suppressed,
+}
+
+const fn plugin_warmup_plan(managed_turn_auth: bool, quota_probe: bool) -> PluginWarmupPlan {
+    if quota_probe {
+        PluginWarmupPlan::Suppressed
+    } else if managed_turn_auth {
+        PluginWarmupPlan::AccountNeutral
+    } else {
+        PluginWarmupPlan::All
+    }
+}
+
+#[cfg(test)]
+mod speculative_startup_tests {
+    use super::ManagedPreAdmissionRpcPolicy;
+    use super::PluginWarmupPlan;
+    use super::account_scoped_startup_workers_enabled;
+    use super::managed_pre_admission_rpc_policy;
+    use super::managed_pre_admission_rpc_policy_for_request;
+    use super::plugin_warmup_plan;
+    use codex_app_server_protocol::ClientRequest;
+    use codex_app_server_protocol::FeedbackUploadParams;
+    use codex_app_server_protocol::GetAccountParams;
+    use codex_app_server_protocol::GetAuthStatusParams;
+    use codex_app_server_protocol::RequestId;
+
+    #[test]
+    fn suppressed_startup_defers_account_scoped_workers() {
+        assert!(!account_scoped_startup_workers_enabled(true));
+        assert!(account_scoped_startup_workers_enabled(false));
+    }
+
+    #[test]
+    fn quota_probe_suppresses_every_plugin_warmup() {
+        assert_eq!(
+            plugin_warmup_plan(false, true),
+            PluginWarmupPlan::Suppressed
+        );
+        assert_eq!(plugin_warmup_plan(true, true), PluginWarmupPlan::Suppressed);
+    }
+
+    #[test]
+    fn managed_and_stock_plugin_warmups_keep_existing_scope() {
+        assert_eq!(
+            plugin_warmup_plan(true, false),
+            PluginWarmupPlan::AccountNeutral
+        );
+        assert_eq!(plugin_warmup_plan(false, false), PluginWarmupPlan::All);
+    }
+
+    #[test]
+    fn managed_pre_admission_discovery_never_reaches_account_scoped_processors() {
+        for method in [
+            "app/list",
+            "app/read",
+            "app/installed",
+            "plugin/list",
+            "plugin/search",
+            "plugin/installed",
+            "mcpServerStatus/list",
+        ] {
+            assert_eq!(
+                managed_pre_admission_rpc_policy(true, method),
+                ManagedPreAdmissionRpcPolicy::AccountNeutralEmpty,
+                "{method} must return before any processor can resolve auth or start network work"
+            );
+        }
+        assert_eq!(
+            managed_pre_admission_rpc_policy(true, "model/list"),
+            ManagedPreAdmissionRpcPolicy::BundledModels
+        );
+        for method in [
+            "plugin/install",
+            "plugin/read",
+            "mcpServer/tool/call",
+            "mcpServer/resource/read",
+            "mcpServer/oauth/login",
+            "config/mcpServer/reload",
+            "account/login/start",
+            "account/login/cancel",
+            "account/logout",
+            "account/rateLimits/read",
+            "account/rateLimitResetCredit/consume",
+            "account/usage/read",
+            "account/workspaceMessages/read",
+            "account/sendAddCreditsNudgeEmail",
+            "account/chatgptAuthTokens/refresh",
+            "skills/list",
+            "hooks/list",
+            "feedback/upload",
+            "thread/realtime/start",
+            "externalAgentConfig/import",
+            "externalAgentConfig/import/recordHistory",
+            "externalAgentConfig/import/readHistories",
+            "remoteControl/enable",
+            "remoteControl/disable",
+        ] {
+            assert_eq!(
+                managed_pre_admission_rpc_policy(true, method),
+                ManagedPreAdmissionRpcPolicy::Deferred,
+                "{method} must return before its account-scoped processor is invoked"
+            );
+        }
+
+        let cached_account = ClientRequest::GetAccount {
+            request_id: RequestId::Integer(1),
+            params: GetAccountParams {
+                refresh_token: false,
+            },
+        };
+        assert_eq!(
+            managed_pre_admission_rpc_policy_for_request(true, &cached_account),
+            ManagedPreAdmissionRpcPolicy::Normal,
+            "cached account bootstrap must not resolve or refresh auth"
+        );
+        let refreshing_account = ClientRequest::GetAccount {
+            request_id: RequestId::Integer(2),
+            params: GetAccountParams {
+                refresh_token: true,
+            },
+        };
+        assert_eq!(
+            managed_pre_admission_rpc_policy_for_request(true, &refreshing_account),
+            ManagedPreAdmissionRpcPolicy::Deferred
+        );
+        let cached_legacy_status = ClientRequest::GetAuthStatus {
+            request_id: RequestId::Integer(3),
+            params: GetAuthStatusParams {
+                include_token: Some(false),
+                refresh_token: Some(false),
+            },
+        };
+        assert_eq!(
+            managed_pre_admission_rpc_policy_for_request(true, &cached_legacy_status),
+            ManagedPreAdmissionRpcPolicy::Normal
+        );
+        let refreshing_legacy_status = ClientRequest::GetAuthStatus {
+            request_id: RequestId::Integer(4),
+            params: GetAuthStatusParams {
+                include_token: Some(false),
+                refresh_token: Some(true),
+            },
+        };
+        assert_eq!(
+            managed_pre_admission_rpc_policy_for_request(true, &refreshing_legacy_status),
+            ManagedPreAdmissionRpcPolicy::Deferred
+        );
+        let token_bearing_legacy_status = ClientRequest::GetAuthStatus {
+            request_id: RequestId::Integer(5),
+            params: GetAuthStatusParams {
+                include_token: Some(true),
+                refresh_token: Some(false),
+            },
+        };
+        assert_eq!(
+            managed_pre_admission_rpc_policy_for_request(true, &token_bearing_legacy_status),
+            ManagedPreAdmissionRpcPolicy::Deferred
+        );
+
+        let feedback_upload = ClientRequest::FeedbackUpload {
+            request_id: RequestId::Integer(6),
+            params: FeedbackUploadParams {
+                classification: "bug".to_string(),
+                reason: Some("must not dispatch in managed mode".to_string()),
+                thread_id: None,
+                include_logs: false,
+                extra_log_files: None,
+                tags: None,
+            },
+        };
+        assert_eq!(
+            managed_pre_admission_rpc_policy_for_request(true, &feedback_upload),
+            ManagedPreAdmissionRpcPolicy::Deferred,
+            "managed feedback must return at the central policy before the uploader reads cached auth or starts network work"
+        );
+    }
+
+    #[test]
+    fn stock_app_server_keeps_account_scoped_rpc_routes() {
+        for method in [
+            "app/list",
+            "plugin/search",
+            "model/list",
+            "mcpServer/tool/call",
+        ] {
+            assert_eq!(
+                managed_pre_admission_rpc_policy(false, method),
+                ManagedPreAdmissionRpcPolicy::Normal
+            );
+        }
     }
 }
 

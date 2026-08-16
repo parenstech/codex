@@ -13,10 +13,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
+use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
+use tokio::sync::OwnedRwLockReadGuard;
+use tokio::sync::OwnedRwLockWriteGuard;
+use tokio::sync::RwLock as AsyncRwLock;
 use tokio::sync::Semaphore;
 use tokio::sync::watch;
 use tracing::instrument;
@@ -49,6 +54,8 @@ pub use crate::auth::storage::AuthDotJson;
 pub use crate::auth::storage::AuthKeyringBackendKind;
 use crate::auth::storage::AuthStorageBackend;
 use crate::auth::storage::create_auth_storage;
+use crate::auth::storage::lock_auth_home;
+use crate::auth::storage::same_credential_source;
 use crate::auth::util::try_parse_error_message;
 use crate::default_client::create_client;
 use crate::default_client::create_default_auth_client;
@@ -827,14 +834,35 @@ fn persist_agent_identity_record(
     let mut guard = auth_dot_json
         .lock()
         .map_err(|_| std::io::Error::other("failed to lock auth state"))?;
-    let mut auth = storage
-        .load()?
-        .or_else(|| guard.clone())
-        .ok_or_else(|| std::io::Error::other("auth data is not available"))?;
-    auth.agent_identity = Some(AgentIdentityStorage::Record(record));
-    storage.save(&auth)?;
-    *guard = Some(auth);
-    Ok(())
+    for _ in 0..8 {
+        let stored = storage.load()?;
+        let mut auth = stored
+            .clone()
+            .or_else(|| guard.clone())
+            .ok_or_else(|| std::io::Error::other("auth data is not available"))?;
+        let stored_account_id = auth.tokens.as_ref().and_then(|tokens| {
+            tokens
+                .account_id
+                .as_deref()
+                .or(tokens.id_token.chatgpt_account_id.as_deref())
+        });
+        if auth.resolved_mode() != AuthMode::Chatgpt
+            || stored_account_id != Some(record.account_id.as_str())
+        {
+            return Err(std::io::Error::other(
+                "auth account changed while agent identity was being persisted",
+            ));
+        }
+        auth.agent_identity = Some(AgentIdentityStorage::Record(record.clone()));
+        if storage.compare_and_swap(stored.as_ref(), &auth)? {
+            *guard = Some(auth);
+            return Ok(());
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        "auth storage kept changing while agent identity was being persisted",
+    ))
 }
 
 pub const OPENAI_API_KEY_ENV_VAR: &str = "OPENAI_API_KEY";
@@ -870,6 +898,11 @@ pub fn logout(
     auth_credentials_store_mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
 ) -> std::io::Result<bool> {
+    let _storage_lock = if auth_credentials_store_mode == AuthCredentialsStoreMode::Ephemeral {
+        None
+    } else {
+        Some(lock_auth_home(codex_home)?)
+    };
     let storage = create_auth_storage(
         codex_home.to_path_buf(),
         auth_credentials_store_mode,
@@ -1036,12 +1069,17 @@ pub fn save_auth(
     auth_credentials_store_mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
 ) -> std::io::Result<()> {
+    let _storage_lock = if auth_credentials_store_mode == AuthCredentialsStoreMode::Ephemeral {
+        None
+    } else {
+        Some(lock_auth_home(codex_home)?)
+    };
     let storage = create_auth_storage(
         codex_home.to_path_buf(),
         auth_credentials_store_mode,
         keyring_backend_kind,
     );
-    storage.save(auth)
+    storage.save_atomic(auth)
 }
 
 /// Load the raw stored auth payload without applying environment overrides.
@@ -1476,6 +1514,7 @@ async fn load_auth(
 }
 
 // Persist refreshed tokens into auth storage and update last_refresh.
+#[cfg(test)]
 fn persist_tokens(
     storage: &Arc<dyn AuthStorageBackend>,
     id_token: Option<String>,
@@ -1497,8 +1536,44 @@ fn persist_tokens(
         tokens.refresh_token = refresh_token;
     }
     auth_dot_json.last_refresh = Some(Utc::now());
-    storage.save(&auth_dot_json)?;
+    storage.save_atomic(&auth_dot_json)?;
     Ok(auth_dot_json)
+}
+
+#[derive(Debug, PartialEq)]
+enum PersistTokensIfUnchanged {
+    Persisted(AuthDotJson),
+    SourceChanged,
+}
+
+/// Applies a refresh response only if storage still contains the exact auth
+/// snapshot used to obtain that response. The storage backend performs the
+/// comparison and atomic write under its per-home cross-process lock.
+fn persist_tokens_if_unchanged(
+    storage: &Arc<dyn AuthStorageBackend>,
+    expected_auth: &AuthDotJson,
+    id_token: Option<String>,
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+) -> std::io::Result<PersistTokensIfUnchanged> {
+    let mut auth_dot_json = expected_auth.clone();
+
+    let tokens = auth_dot_json.tokens.get_or_insert_with(TokenData::default);
+    if let Some(id_token) = id_token {
+        tokens.id_token = parse_chatgpt_jwt_claims(&id_token).map_err(std::io::Error::other)?;
+    }
+    if let Some(access_token) = access_token {
+        tokens.access_token = access_token;
+    }
+    if let Some(refresh_token) = refresh_token {
+        tokens.refresh_token = refresh_token;
+    }
+    auth_dot_json.last_refresh = Some(Utc::now());
+    if storage.update_tokens_if_unchanged(expected_auth, &auth_dot_json)? {
+        Ok(PersistTokensIfUnchanged::Persisted(auth_dot_json))
+    } else {
+        Ok(PersistTokensIfUnchanged::SourceChanged)
+    }
 }
 
 // Requests refreshed ChatGPT OAuth tokens from the auth service using a refresh token.
@@ -1691,6 +1766,15 @@ impl AuthDotJson {
 /// Internal cached auth state.
 #[derive(Clone)]
 struct CachedAuth {
+    /// Directory containing the credential store backing `auth`.
+    ///
+    /// This intentionally lives in the same lock as the cached credential so
+    /// an account switch cannot publish a credential from one home with the
+    /// storage location of another.
+    auth_home: PathBuf,
+    /// Whether this manager was explicitly rebound to the durable store at
+    /// `auth_home`, bypassing any process-local external-token mirror.
+    persisted_auth_home_selected: bool,
     auth: Option<CodexAuth>,
     /// Permanent refresh failure cached for the current auth snapshot so
     /// later refresh attempts for the same credentials fail fast without network.
@@ -1706,6 +1790,11 @@ struct AuthScopedRefreshFailure {
 impl Debug for CachedAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CachedAuth")
+            .field("auth_home", &self.auth_home)
+            .field(
+                "persisted_auth_home_selected",
+                &self.persisted_auth_home_selected,
+            )
             .field(
                 "auth_mode",
                 &self.auth.as_ref().map(CodexAuth::api_auth_mode),
@@ -1719,6 +1808,50 @@ impl Debug for CachedAuth {
             )
             .finish()
     }
+}
+
+/// Result of selecting a credential home for subsequent authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthHomeSwitch {
+    /// Whether the selected home or account identity changed.
+    pub changed: bool,
+}
+
+/// Cloneable ownership of a shared authentication epoch.
+///
+/// Root turns publish the read guard produced by downgrading their write
+/// guard. Descendant tasks clone that published lease instead of queueing a
+/// new read behind a waiting account-switch writer.
+#[derive(Clone)]
+pub struct AuthEpochReadLease {
+    _guard: Arc<OwnedRwLockReadGuard<()>>,
+}
+
+/// Validation or storage failure while selecting a credential home.
+#[derive(Debug, Error)]
+pub enum AuthHomeSwitchError {
+    #[error("auth refresh lock is closed")]
+    RefreshLockClosed,
+    #[error("credential-home switching is unavailable with external auth")]
+    ExternalAuth,
+    #[error("failed to load selected credential home")]
+    Load(#[source] std::io::Error),
+    #[error("selected credential home has no authentication")]
+    MissingAuth,
+    #[error("selected credential home is not backed by normal ChatGPT auth")]
+    UnsupportedAuth,
+    #[error("selected ChatGPT authentication has no account id")]
+    MissingAccountId,
+    #[error("selected ChatGPT authentication does not match the expected account")]
+    AccountMismatch,
+    #[error("workspace ChatGPT accounts cannot be switched in place")]
+    WorkspaceAccount,
+    #[error("selected ChatGPT account is not a recognized personal plan")]
+    UnknownPlan,
+    #[error("auth cache lock is poisoned")]
+    CachePoisoned,
+    #[error("managed authentication is quarantined until process restart")]
+    Quarantined,
 }
 
 enum UnauthorizedRecoveryStep {
@@ -1735,6 +1868,8 @@ enum ReloadOutcome {
     ReloadedNoChange,
     /// Reload was skipped (missing or mismatched account id)
     Skipped,
+    /// Reload failed before a new snapshot could be validated.
+    Failed(RefreshTokenError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1904,6 +2039,10 @@ impl UnauthorizedRecovery {
                             REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE.to_string(),
                         )));
                     }
+                    ReloadOutcome::Failed(err) => {
+                        self.step = UnauthorizedRecoveryStep::Done;
+                        return Err(err);
+                    }
                 }
             }
             UnauthorizedRecoveryStep::RefreshToken => {
@@ -1937,9 +2076,23 @@ impl UnauthorizedRecovery {
 /// `reload()` is called explicitly. This matches the design goal of avoiding
 /// different parts of the program seeing inconsistent auth data mid‑run.
 pub struct AuthManager {
+    /// Home used for configuration, session history, and all non-auth state.
+    /// Credential failover must not change this path.
     codex_home: PathBuf,
     inner: RwLock<CachedAuth>,
+    /// Serializes account epochs. Model-bearing tasks hold a read lease; a
+    /// caller changing credential identity holds the write lease until all
+    /// account-scoped runtime state has been rebound.
+    auth_epoch: Arc<AsyncRwLock<()>>,
+    active_auth_epoch_read: Mutex<Weak<OwnedRwLockReadGuard<()>>>,
+    /// One-way fail-closed state used when an account switch cannot be
+    /// reconciled with its external broker. Canonical credentials remain on
+    /// disk, but this process may never load or expose them again.
+    managed_auth_quarantined: AtomicBool,
     auth_change_tx: watch::Sender<u64>,
+    /// Changes only when request identity changes. Token rotation for the same
+    /// account updates `auth_change_tx` but leaves this revision stable.
+    auth_identity_change_tx: watch::Sender<u64>,
     enable_codex_api_key_env: bool,
     auth_credentials_store_mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
@@ -1991,6 +2144,7 @@ impl Debug for AuthManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthManager")
             .field("codex_home", &self.codex_home)
+            .field("auth_home", &self.auth_home())
             .field("inner", &self.inner)
             .field("enable_codex_api_key_env", &self.enable_codex_api_key_env)
             .field(
@@ -2064,13 +2218,20 @@ impl AuthManager {
         let agent_identity_authapi_base_url =
             agent_identity_authapi_base_url(chatgpt_base_url.as_deref()).ok();
         let (auth_change_tx, _auth_change_rx) = watch::channel(0);
+        let (auth_identity_change_tx, _auth_identity_change_rx) = watch::channel(0);
         Self {
-            codex_home,
+            codex_home: codex_home.clone(),
             inner: RwLock::new(CachedAuth {
+                auth_home: codex_home,
+                persisted_auth_home_selected: false,
                 auth: managed_auth,
                 permanent_refresh_failure: None,
             }),
+            auth_epoch: Arc::new(AsyncRwLock::new(())),
+            active_auth_epoch_read: Mutex::new(Weak::new()),
+            managed_auth_quarantined: AtomicBool::new(false),
             auth_change_tx,
+            auth_identity_change_tx,
             enable_codex_api_key_env,
             auth_credentials_store_mode,
             keyring_backend_kind,
@@ -2090,15 +2251,22 @@ impl AuthManager {
     /// Create an AuthManager with a specific CodexAuth, for testing only.
     pub fn from_auth_for_testing(auth: CodexAuth) -> Arc<Self> {
         let cached = CachedAuth {
+            auth_home: PathBuf::from("non-existent"),
+            persisted_auth_home_selected: false,
             auth: Some(auth),
             permanent_refresh_failure: None,
         };
         let (auth_change_tx, _auth_change_rx) = watch::channel(0);
+        let (auth_identity_change_tx, _auth_identity_change_rx) = watch::channel(0);
 
         Arc::new(Self {
             codex_home: PathBuf::from("non-existent"),
             inner: RwLock::new(cached),
+            auth_epoch: Arc::new(AsyncRwLock::new(())),
+            active_auth_epoch_read: Mutex::new(Weak::new()),
+            managed_auth_quarantined: AtomicBool::new(false),
             auth_change_tx,
+            auth_identity_change_tx,
             enable_codex_api_key_env: false,
             auth_credentials_store_mode: AuthCredentialsStoreMode::File,
             keyring_backend_kind: AuthKeyringBackendKind::default(),
@@ -2118,14 +2286,21 @@ impl AuthManager {
     /// Create an AuthManager with a specific CodexAuth and codex home, for testing only.
     pub fn from_auth_for_testing_with_home(auth: CodexAuth, codex_home: PathBuf) -> Arc<Self> {
         let cached = CachedAuth {
+            auth_home: codex_home.clone(),
+            persisted_auth_home_selected: false,
             auth: Some(auth),
             permanent_refresh_failure: None,
         };
         let (auth_change_tx, _auth_change_rx) = watch::channel(0);
+        let (auth_identity_change_tx, _auth_identity_change_rx) = watch::channel(0);
         Arc::new(Self {
             codex_home,
             inner: RwLock::new(cached),
+            auth_epoch: Arc::new(AsyncRwLock::new(())),
+            active_auth_epoch_read: Mutex::new(Weak::new()),
+            managed_auth_quarantined: AtomicBool::new(false),
             auth_change_tx,
+            auth_identity_change_tx,
             enable_codex_api_key_env: false,
             auth_credentials_store_mode: AuthCredentialsStoreMode::File,
             keyring_backend_kind: AuthKeyringBackendKind::default(),
@@ -2149,14 +2324,21 @@ impl AuthManager {
         agent_identity_authapi_base_url: String,
     ) -> Arc<Self> {
         let cached = CachedAuth {
+            auth_home: PathBuf::from("non-existent"),
+            persisted_auth_home_selected: false,
             auth: Some(auth),
             permanent_refresh_failure: None,
         };
         let (auth_change_tx, _auth_change_rx) = watch::channel(0);
+        let (auth_identity_change_tx, _auth_identity_change_rx) = watch::channel(0);
         Arc::new(Self {
             codex_home: PathBuf::from("non-existent"),
             inner: RwLock::new(cached),
+            auth_epoch: Arc::new(AsyncRwLock::new(())),
+            active_auth_epoch_read: Mutex::new(Weak::new()),
+            managed_auth_quarantined: AtomicBool::new(false),
             auth_change_tx,
+            auth_identity_change_tx,
             enable_codex_api_key_env: false,
             auth_credentials_store_mode: AuthCredentialsStoreMode::File,
             keyring_backend_kind: AuthKeyringBackendKind::default(),
@@ -2179,13 +2361,20 @@ impl AuthManager {
 
     pub fn external_bearer_only(config: ModelProviderAuthInfo) -> Arc<Self> {
         let (auth_change_tx, _auth_change_rx) = watch::channel(0);
+        let (auth_identity_change_tx, _auth_identity_change_rx) = watch::channel(0);
         Arc::new(Self {
             codex_home: PathBuf::from("non-existent"),
             inner: RwLock::new(CachedAuth {
+                auth_home: PathBuf::from("non-existent"),
+                persisted_auth_home_selected: false,
                 auth: None,
                 permanent_refresh_failure: None,
             }),
+            auth_epoch: Arc::new(AsyncRwLock::new(())),
+            active_auth_epoch_read: Mutex::new(Weak::new()),
+            managed_auth_quarantined: AtomicBool::new(false),
             auth_change_tx,
+            auth_identity_change_tx,
             enable_codex_api_key_env: false,
             auth_credentials_store_mode: AuthCredentialsStoreMode::File,
             keyring_backend_kind: AuthKeyringBackendKind::default(),
@@ -2210,15 +2399,209 @@ impl AuthManager {
 
     /// Current cached auth (clone) without attempting a refresh.
     pub fn auth_cached(&self) -> Option<CodexAuth> {
+        if self.managed_auth_quarantined.load(Ordering::Acquire) {
+            return None;
+        }
         self.inner
             .read()
             .ok()
             .and_then(|cached| cached.auth.clone())
     }
 
+    /// Credential-store home backing the cached authentication snapshot.
+    /// This is deliberately independent from the configuration/session home.
+    pub fn auth_home(&self) -> PathBuf {
+        self.inner
+            .read()
+            .map(|cached| cached.auth_home.clone())
+            .unwrap_or_else(|_| self.codex_home.clone())
+    }
+
+    /// Acquires a shared lease for work that must remain on one auth identity.
+    pub async fn acquire_auth_epoch_read(&self) -> OwnedRwLockReadGuard<()> {
+        Arc::clone(&self.auth_epoch).read_owned().await
+    }
+
+    /// Publishes a root turn's downgraded read guard for descendant tasks.
+    pub fn publish_auth_epoch_read(&self, guard: OwnedRwLockReadGuard<()>) -> AuthEpochReadLease {
+        let guard = Arc::new(guard);
+        let mut active = self
+            .active_auth_epoch_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = Arc::downgrade(&guard);
+        AuthEpochReadLease { _guard: guard }
+    }
+
+    /// Shares the active root turn's authentication epoch when one exists,
+    /// otherwise acquires and publishes a new read epoch.
+    pub async fn acquire_or_share_auth_epoch_read(&self) -> AuthEpochReadLease {
+        if let Some(lease) = self.try_share_auth_epoch_read() {
+            return lease;
+        }
+
+        let guard = self.acquire_auth_epoch_read().await;
+        if let Some(lease) = self.try_share_auth_epoch_read() {
+            drop(guard);
+            return lease;
+        }
+        self.publish_auth_epoch_read(guard)
+    }
+
+    /// Clones the currently published root authentication epoch, if any.
+    pub fn try_share_auth_epoch_read(&self) -> Option<AuthEpochReadLease> {
+        self.active_auth_epoch_read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade()
+            .map(|guard| AuthEpochReadLease { _guard: guard })
+    }
+
+    /// Acquires the exclusive lease required while changing auth identity and
+    /// rebinding account-scoped runtime state.
+    pub async fn acquire_auth_epoch_write(&self) -> OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.auth_epoch).write_owned().await
+    }
+
+    /// Permanently removes authentication from this process after an external
+    /// managed-auth transaction can no longer be reconciled. The caller holds
+    /// the epoch writer, so no model-bearing task can observe the transition.
+    /// Credential files are deliberately left untouched for a clean restart.
+    pub fn quarantine_managed_auth(&self, _auth_epoch: &OwnedRwLockWriteGuard<()>) {
+        if self.managed_auth_quarantined.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(mut external_auth) = self.external_auth.write() {
+            *external_auth = None;
+        }
+        let mut cached = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cached.auth = None;
+        cached.permanent_refresh_failure = None;
+        self.auth_change_tx.send_modify(|revision| *revision += 1);
+        self.auth_identity_change_tx
+            .send_modify(|revision| *revision += 1);
+    }
+
+    /// Selects a normal, persisted ChatGPT credential store for future auth
+    /// reads and refresh writes.
+    ///
+    /// The caller must retain `auth_epoch`, obtained from
+    /// [`Self::acquire_auth_epoch_write`], until all account-scoped runtime
+    /// state has been rebound, then downgrade that guard for the lifetime of
+    /// the turn. Credential loading and publication are serialized with token
+    /// refresh. Failure leaves both the selected home and cached auth
+    /// unchanged.
+    pub async fn switch_auth_home(
+        &self,
+        _auth_epoch: &OwnedRwLockWriteGuard<()>,
+        auth_home: &Path,
+        expected_account_id: &str,
+    ) -> Result<AuthHomeSwitch, AuthHomeSwitchError> {
+        if self.managed_auth_quarantined.load(Ordering::Acquire) {
+            return Err(AuthHomeSwitchError::Quarantined);
+        }
+        let _refresh_guard = self
+            .refresh_lock
+            .acquire()
+            .await
+            .map_err(|_| AuthHomeSwitchError::RefreshLockClosed)?;
+
+        if self.has_external_auth() {
+            return Err(AuthHomeSwitchError::ExternalAuth);
+        }
+
+        if self.auth_credentials_store_mode == AuthCredentialsStoreMode::Ephemeral {
+            return Err(AuthHomeSwitchError::UnsupportedAuth);
+        }
+        // Account failover must bind to the target's durable credential
+        // source. In particular, do not consult the process-local external
+        // token mirror that ordinary auth loading intentionally prioritizes.
+        let storage = create_auth_storage(
+            auth_home.to_path_buf(),
+            self.auth_credentials_store_mode,
+            self.keyring_backend_kind,
+        );
+        let auth_dot_json = storage
+            .load()
+            .map_err(AuthHomeSwitchError::Load)?
+            .ok_or(AuthHomeSwitchError::MissingAuth)?;
+        let allowed_login_methods = self.allowed_login_methods();
+        if auth_dot_json.resolved_mode() != AuthMode::Chatgpt
+            || !auth_mode_is_allowed(Some(&allowed_login_methods), auth_dot_json.resolved_mode())
+        {
+            return Err(AuthHomeSwitchError::UnsupportedAuth);
+        }
+        let candidate = CodexAuth::from_auth_dot_json(
+            auth_home,
+            auth_dot_json,
+            self.auth_credentials_store_mode,
+            self.chatgpt_base_url.as_deref(),
+            self.keyring_backend_kind,
+            self.agent_identity_authapi_base_url.as_deref(),
+            &self.auth_route_config,
+        )
+        .await
+        .map_err(AuthHomeSwitchError::Load)?;
+
+        if !matches!(candidate, CodexAuth::Chatgpt(_)) {
+            return Err(AuthHomeSwitchError::UnsupportedAuth);
+        }
+        let Some(account_id) = candidate.get_account_id() else {
+            return Err(AuthHomeSwitchError::MissingAccountId);
+        };
+        if account_id != expected_account_id {
+            return Err(AuthHomeSwitchError::AccountMismatch);
+        }
+        match candidate.account_plan_type() {
+            Some(
+                AccountPlanType::Free
+                | AccountPlanType::Go
+                | AccountPlanType::Plus
+                | AccountPlanType::Pro
+                | AccountPlanType::ProLite,
+            ) => {}
+            Some(plan) if plan.is_workspace_account() => {
+                return Err(AuthHomeSwitchError::WorkspaceAccount);
+            }
+            _ => return Err(AuthHomeSwitchError::UnknownPlan),
+        }
+
+        let mut cached = self
+            .inner
+            .write()
+            .map_err(|_| AuthHomeSwitchError::CachePoisoned)?;
+        let changed_for_refresh =
+            !Self::auths_equal_for_refresh(cached.auth.as_ref(), Some(&candidate));
+        let identity_changed = cached.auth_home != auth_home
+            || !Self::auths_equal_for_identity(cached.auth.as_ref(), Some(&candidate));
+        cached.auth_home = auth_home.to_path_buf();
+        cached.persisted_auth_home_selected = true;
+        cached.auth = Some(candidate);
+        if changed_for_refresh {
+            cached.permanent_refresh_failure = None;
+            self.auth_change_tx.send_modify(|revision| *revision += 1);
+        }
+        if identity_changed {
+            self.auth_identity_change_tx
+                .send_modify(|revision| *revision += 1);
+        }
+        Ok(AuthHomeSwitch {
+            changed: identity_changed,
+        })
+    }
+
     /// Subscribes to cached auth changes that can affect request recovery.
     pub fn auth_change_receiver(&self) -> watch::Receiver<u64> {
         self.auth_change_tx.subscribe()
+    }
+
+    /// Subscribes to account-identity changes. Unlike [`Self::auth_change_receiver`],
+    /// this revision remains stable across token refresh for the same account.
+    pub fn auth_identity_change_receiver(&self) -> watch::Receiver<u64> {
+        self.auth_identity_change_tx.subscribe()
     }
 
     pub fn refresh_failure_for_auth(&self, auth: &CodexAuth) -> Option<RefreshTokenFailedError> {
@@ -2236,19 +2619,28 @@ impl AuthManager {
     /// a guarded reload and then refreshes only if the on-disk auth is unchanged.
     #[instrument(level = "trace", skip_all)]
     pub async fn auth(&self) -> Option<CodexAuth> {
+        if self.managed_auth_quarantined.load(Ordering::Acquire) {
+            return None;
+        }
         if self.has_external_auth() {
-            self.reload().await;
+            self.reload_external_auth_if_same_identity().await;
             return self.auth_cached();
         }
 
         let auth = self.auth_cached()?;
         if Self::should_refresh_proactively(&auth)
-            && let Err(err) = self.refresh_token().await
+            && let Err(err) = self.refresh_token_boxed().await
         {
             tracing::error!("Failed to refresh token: {}", err);
             return Some(auth);
         }
         self.auth_cached()
+    }
+
+    fn refresh_token_boxed(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RefreshTokenError>> + Send + '_>> {
+        Box::pin(self.refresh_token())
     }
 
     pub async fn agent_identity_auth(
@@ -2316,9 +2708,112 @@ impl AuthManager {
 
     /// Reloads auth from the active source. Returns whether the auth value changed.
     pub async fn reload(&self) -> bool {
+        if self.managed_auth_quarantined.load(Ordering::Acquire) {
+            return false;
+        }
+        // External providers are arbitrary async code. Resolve before taking
+        // the process-wide epoch or refresh locks so a stalled or re-entrant
+        // provider cannot block every admitted turn.
+        let resolved_external = if let Some(external_auth) = self.external_auth() {
+            let auth_revision = *self.auth_change_tx.borrow();
+            let auth = match self.resolve_external_auth(&external_auth).await {
+                Ok(auth) => auth,
+                Err(err) => {
+                    tracing::error!(
+                        "Failed to reload external auth; preserving the cached snapshot: {err}"
+                    );
+                    return false;
+                }
+            };
+            Some((external_auth, auth_revision, auth))
+        } else {
+            None
+        };
+
+        let _auth_epoch = self.acquire_auth_epoch_write().await;
+        let _refresh_guard = match self.refresh_lock.acquire().await {
+            Ok(guard) => guard,
+            Err(err) => {
+                tracing::error!("Failed to acquire auth refresh lock: {err}");
+                return false;
+            }
+        };
+
+        if let Some((external_auth, auth_revision, auth)) = resolved_external {
+            let Some(current_external_auth) = self.external_auth() else {
+                tracing::info!("Discarding external auth reload from a removed provider");
+                return false;
+            };
+            if !Arc::ptr_eq(&external_auth, &current_external_auth) {
+                tracing::info!("Discarding external auth reload from a replaced provider");
+                return false;
+            }
+            if *self.auth_change_tx.borrow() != auth_revision {
+                tracing::info!("Discarding external auth reload from a stale resolution");
+                return false;
+            }
+            let auth_home = self.auth_home();
+            return self.set_cached_auth_for_home(&auth_home, Some(auth));
+        }
+
+        if self.has_external_auth() {
+            tracing::info!("Discarding file auth reload after an external provider was installed");
+            return false;
+        }
+        self.reload_allowing_identity_change().await
+    }
+
+    async fn reload_allowing_identity_change(&self) -> bool {
         tracing::info!("Reloading auth");
-        let new_auth = self.load_auth().await;
-        self.set_cached_auth(new_auth)
+        let auth_home = self.auth_home();
+        match self.load_auth().await {
+            Ok(new_auth) => self.set_cached_auth_for_home(&auth_home, new_auth),
+            Err(err) => {
+                tracing::error!("Failed to reload auth; preserving the cached snapshot: {err}");
+                false
+            }
+        }
+    }
+
+    async fn reload_external_auth_if_same_identity(&self) -> bool {
+        let Some(external_auth) = self.external_auth() else {
+            return false;
+        };
+        let auth_revision = *self.auth_change_tx.borrow();
+        // Do not invoke provider code while holding the refresh semaphore. A
+        // provider may be slow and may itself consult authentication state.
+        let auth = match self.resolve_external_auth(&external_auth).await {
+            Ok(auth) => auth,
+            Err(err) => {
+                tracing::error!("Failed to resolve external auth: {err}");
+                return false;
+            }
+        };
+        let _refresh_guard = match self.refresh_lock.acquire().await {
+            Ok(guard) => guard,
+            Err(err) => {
+                tracing::error!("Failed to acquire auth refresh lock: {err}");
+                return false;
+            }
+        };
+        let Some(current_external_auth) = self.external_auth() else {
+            return false;
+        };
+        if !Arc::ptr_eq(&external_auth, &current_external_auth) {
+            tracing::info!("Discarding external auth refresh from a replaced provider");
+            return false;
+        }
+        if *self.auth_change_tx.borrow() != auth_revision {
+            tracing::info!("Discarding external auth refresh from a stale resolution");
+            return false;
+        }
+        match self.commit_external_auth_refresh(auth) {
+            Ok(changed) => changed,
+            Err(err) => {
+                tracing::error!("Refusing external auth identity change during refresh: {err}");
+                false
+            }
+        }
     }
 
     async fn reload_if_account_id_matches(
@@ -2333,7 +2828,11 @@ impl AuthManager {
             }
         };
 
-        let new_auth = self.load_auth().await;
+        let auth_home = self.auth_home();
+        let new_auth = match self.load_auth().await {
+            Ok(auth) => auth,
+            Err(err) => return ReloadOutcome::Failed(err),
+        };
         let new_account_id = new_auth.as_ref().and_then(CodexAuth::get_account_id);
 
         if new_account_id.as_deref() != Some(expected_account_id) {
@@ -2347,8 +2846,8 @@ impl AuthManager {
         tracing::info!("Reloading auth for account {expected_account_id}");
         let cached_before_reload = self.auth_cached();
         let auth_changed =
-            !Self::auths_equal_for_refresh(cached_before_reload.as_ref(), new_auth.as_ref());
-        self.set_cached_auth(new_auth);
+            !Self::auths_equal_for_token_refresh(cached_before_reload.as_ref(), new_auth.as_ref());
+        self.set_cached_auth_for_home(&auth_home, new_auth);
         if auth_changed {
             ReloadOutcome::ReloadedChanged
         } else {
@@ -2363,7 +2862,15 @@ impl AuthManager {
                 (AuthMode::ApiKey, AuthMode::ApiKey) => a.api_key() == b.api_key(),
                 (AuthMode::Chatgpt, AuthMode::Chatgpt)
                 | (AuthMode::ChatgptAuthTokens, AuthMode::ChatgptAuthTokens) => {
-                    a.get_current_auth_json() == b.get_current_auth_json()
+                    match (a.get_current_auth_json(), b.get_current_auth_json()) {
+                        (Some(a), Some(b)) => {
+                            a.auth_mode == b.auth_mode
+                                && a.tokens == b.tokens
+                                && a.agent_identity == b.agent_identity
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    }
                 }
                 (AuthMode::Headers, AuthMode::Headers) => a == b,
                 (AuthMode::AgentIdentity, AuthMode::AgentIdentity) => match (a, b) {
@@ -2380,10 +2887,48 @@ impl AuthManager {
         }
     }
 
+    /// Equality for deciding whether another process already replaced the
+    /// credentials that an OAuth refresh would update. Agent identity metadata
+    /// can invalidate transports, but it does not make an expired ChatGPT
+    /// access token usable, so it must not suppress an authority refresh.
+    fn auths_equal_for_token_refresh(a: Option<&CodexAuth>, b: Option<&CodexAuth>) -> bool {
+        match (a, b) {
+            (Some(CodexAuth::Chatgpt(a)), Some(CodexAuth::Chatgpt(b))) => {
+                match (a.current_auth_json(), b.current_auth_json()) {
+                    (Some(a), Some(b)) => same_credential_source(&a, &b),
+                    (None, None) => true,
+                    _ => false,
+                }
+            }
+            _ => Self::auths_equal_for_refresh(a, b),
+        }
+    }
+
     fn auths_equal(a: Option<&CodexAuth>, b: Option<&CodexAuth>) -> bool {
         match (a, b) {
             (None, None) => true,
             (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn auths_equal_for_identity(a: Option<&CodexAuth>, b: Option<&CodexAuth>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) if a.api_auth_mode() == b.api_auth_mode() => {
+                match a.api_auth_mode() {
+                    AuthMode::Chatgpt
+                    | AuthMode::ChatgptAuthTokens
+                    | AuthMode::AgentIdentity
+                    | AuthMode::PersonalAccessToken => a
+                        .get_account_id()
+                        .zip(b.get_account_id())
+                        .is_some_and(|(a, b)| a == b),
+                    AuthMode::ApiKey | AuthMode::Headers | AuthMode::BedrockApiKey => {
+                        Self::auths_equal_for_refresh(Some(a), Some(b))
+                    }
+                }
+            }
             _ => false,
         }
     }
@@ -2407,54 +2952,199 @@ impl AuthManager {
         }
     }
 
-    async fn load_auth(&self) -> Option<CodexAuth> {
+    async fn load_auth(&self) -> Result<Option<CodexAuth>, RefreshTokenError> {
+        if self.managed_auth_quarantined.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         if let Some(external_auth) = self.external_auth() {
-            return match self.resolve_external_auth(&external_auth).await {
-                Ok(auth) => Some(auth),
-                Err(err) => {
-                    tracing::error!("Failed to resolve external auth: {err}");
-                    None
-                }
-            };
+            return self.resolve_external_auth(&external_auth).await.map(Some);
         }
 
-        let allowed_login_methods = self.allowed_login_methods();
-        let effective_chatgpt_workspaces = self.effective_chatgpt_workspaces();
-        load_auth(
-            &self.codex_home,
-            self.enable_codex_api_key_env,
-            self.auth_credentials_store_mode,
-            Some(&allowed_login_methods),
-            effective_chatgpt_workspaces.as_deref(),
-            self.chatgpt_base_url.as_deref(),
-            self.keyring_backend_kind,
-            self.agent_identity_authapi_base_url.as_deref(),
-            &self.auth_route_config,
-        )
-        .await
-        .ok()
-        .flatten()
-        .filter(|auth| {
-            validate_auth_restrictions(
+        let (auth_home, persisted_auth_home_selected) = self
+            .inner
+            .read()
+            .map(|cached| {
+                (
+                    cached.auth_home.clone(),
+                    cached.persisted_auth_home_selected,
+                )
+            })
+            .map_err(|_| {
+                RefreshTokenError::Transient(std::io::Error::other("auth cache lock is poisoned"))
+            })?;
+        if persisted_auth_home_selected {
+            return self
+                .load_selected_persisted_chatgpt_auth(&auth_home)
+                .await
+                .map_err(RefreshTokenError::from);
+        }
+        self.load_auth_from_home(&auth_home)
+            .await
+            .map_err(RefreshTokenError::from)
+    }
+
+    fn load_selected_persisted_chatgpt_auth<'a>(
+        &'a self,
+        auth_home: &'a Path,
+    ) -> ExternalAuthFuture<'a, Option<CodexAuth>> {
+        Box::pin(async move {
+            if self.auth_credentials_store_mode == AuthCredentialsStoreMode::Ephemeral {
+                return Err(std::io::Error::other(
+                    "selected credential home is not backed by persistent storage",
+                ));
+            }
+            let storage = create_auth_storage(
+                auth_home.to_path_buf(),
+                self.auth_credentials_store_mode,
+                self.keyring_backend_kind,
+            );
+            let Some(auth_dot_json) = storage.load()? else {
+                return Ok(None);
+            };
+            let allowed_login_methods = self.allowed_login_methods();
+            if auth_dot_json.resolved_mode() != AuthMode::Chatgpt
+                || !auth_mode_is_allowed(
+                    Some(&allowed_login_methods),
+                    auth_dot_json.resolved_mode(),
+                )
+            {
+                return Err(std::io::Error::other(
+                    "selected credential home no longer contains normal ChatGPT auth",
+                ));
+            }
+            CodexAuth::from_auth_dot_json(
+                auth_home,
+                auth_dot_json,
+                self.auth_credentials_store_mode,
+                self.chatgpt_base_url.as_deref(),
+                self.keyring_backend_kind,
+                self.agent_identity_authapi_base_url.as_deref(),
+                &self.auth_route_config,
+            )
+            .await
+            .map(Some)
+        })
+    }
+
+    fn load_auth_from_home<'a>(
+        &'a self,
+        auth_home: &'a Path,
+    ) -> ExternalAuthFuture<'a, Option<CodexAuth>> {
+        Box::pin(async move {
+            let allowed_login_methods = self.allowed_login_methods();
+            let effective_chatgpt_workspaces = self.effective_chatgpt_workspaces();
+            load_auth(
+                auth_home,
+                self.enable_codex_api_key_env,
+                self.auth_credentials_store_mode,
                 Some(&allowed_login_methods),
                 effective_chatgpt_workspaces.as_deref(),
-                auth,
+                self.chatgpt_base_url.as_deref(),
+                self.keyring_backend_kind,
+                self.agent_identity_authapi_base_url.as_deref(),
+                &self.auth_route_config,
             )
-            .is_ok()
+            .await
+            .map(|auth| {
+                auth.filter(|auth| {
+                    validate_auth_restrictions(
+                        Some(&allowed_login_methods),
+                        effective_chatgpt_workspaces.as_deref(),
+                        auth,
+                    )
+                    .is_ok()
+                })
+            })
         })
     }
 
     fn set_cached_auth(&self, new_auth: Option<CodexAuth>) -> bool {
         if let Ok(mut guard) = self.inner.write() {
+            self.replace_cached_auth(&mut guard, new_auth)
+        } else {
+            false
+        }
+    }
+
+    fn replace_cached_auth(&self, guard: &mut CachedAuth, new_auth: Option<CodexAuth>) -> bool {
+        if self.managed_auth_quarantined.load(Ordering::Acquire) {
+            guard.auth = None;
+            guard.permanent_refresh_failure = None;
+            return false;
+        }
+        let previous = guard.auth.as_ref();
+        let changed = !AuthManager::auths_equal(previous, new_auth.as_ref());
+        let auth_changed_for_refresh = !Self::auths_equal_for_refresh(previous, new_auth.as_ref());
+        let identity_changed = !Self::auths_equal_for_identity(previous, new_auth.as_ref());
+        if auth_changed_for_refresh {
+            guard.permanent_refresh_failure = None;
+        }
+        tracing::info!("Reloaded auth, changed: {changed}");
+        guard.auth = new_auth;
+        if auth_changed_for_refresh {
+            self.auth_change_tx.send_modify(|revision| *revision += 1);
+        }
+        if identity_changed {
+            self.auth_identity_change_tx
+                .send_modify(|revision| *revision += 1);
+        }
+        changed
+    }
+
+    /// Publishes a reload only if the selected credential home did not change
+    /// while its storage was being read.
+    fn set_cached_auth_for_home(&self, auth_home: &Path, new_auth: Option<CodexAuth>) -> bool {
+        if let Ok(mut guard) = self.inner.write() {
+            if self.managed_auth_quarantined.load(Ordering::Acquire) {
+                guard.auth = None;
+                guard.permanent_refresh_failure = None;
+                return false;
+            }
+            if guard.auth_home != auth_home {
+                tracing::info!("Discarding auth reload from a stale credential home");
+                return false;
+            }
             let previous = guard.auth.as_ref();
             let changed = !AuthManager::auths_equal(previous, new_auth.as_ref());
             let auth_changed_for_refresh =
                 !Self::auths_equal_for_refresh(previous, new_auth.as_ref());
+            let identity_changed = !Self::auths_equal_for_identity(previous, new_auth.as_ref());
             if auth_changed_for_refresh {
                 guard.permanent_refresh_failure = None;
             }
             tracing::info!("Reloaded auth, changed: {changed}");
             guard.auth = new_auth;
+            if auth_changed_for_refresh {
+                self.auth_change_tx.send_modify(|revision| *revision += 1);
+            }
+            if identity_changed {
+                self.auth_identity_change_tx
+                    .send_modify(|revision| *revision += 1);
+            }
+            changed
+        } else {
+            false
+        }
+    }
+
+    /// Publishes a credential rotation after the external provider identity
+    /// has been checked. This intentionally leaves the identity revision
+    /// unchanged while still invalidating credential-bound transports.
+    fn set_cached_auth_preserving_identity(&self, new_auth: CodexAuth) -> bool {
+        if let Ok(mut guard) = self.inner.write() {
+            if self.managed_auth_quarantined.load(Ordering::Acquire) {
+                guard.auth = None;
+                guard.permanent_refresh_failure = None;
+                return false;
+            }
+            let previous = guard.auth.as_ref();
+            let changed = !AuthManager::auths_equal(previous, Some(&new_auth));
+            let auth_changed_for_refresh =
+                !Self::auths_equal_for_refresh(previous, Some(&new_auth));
+            if auth_changed_for_refresh {
+                guard.permanent_refresh_failure = None;
+            }
+            guard.auth = Some(new_auth);
             if auth_changed_for_refresh {
                 self.auth_change_tx.send_modify(|revision| *revision += 1);
             }
@@ -2468,19 +3158,57 @@ impl AuthManager {
         &self,
         external_auth: Arc<dyn ExternalAuth>,
     ) -> Result<(), RefreshTokenError> {
+        if self.managed_auth_quarantined.load(Ordering::Acquire) {
+            return Err(RefreshTokenError::Transient(std::io::Error::other(
+                "managed authentication is quarantined until process restart",
+            )));
+        }
+        // Resolve before taking global exclusion. Installation remains atomic
+        // below, but an arbitrary provider cannot stall current turns while it
+        // fetches credentials.
         let auth = self.resolve_external_auth(&external_auth).await?;
-        *self.external_auth.write().map_err(|_| {
+        let _auth_epoch = self.acquire_auth_epoch_write().await;
+        if self.managed_auth_quarantined.load(Ordering::Acquire) {
+            return Err(RefreshTokenError::Transient(std::io::Error::other(
+                "managed authentication is quarantined until process restart",
+            )));
+        }
+        let _refresh_guard = self.refresh_lock.acquire().await.map_err(|_| {
+            RefreshTokenError::Transient(std::io::Error::other("auth refresh lock is closed"))
+        })?;
+        let mut external_guard = self.external_auth.write().map_err(|_| {
             RefreshTokenError::Transient(std::io::Error::other("external auth lock is poisoned"))
-        })? = Some(external_auth);
-        self.commit_external_auth(auth)
+        })?;
+        let mut cached = self.inner.write().map_err(|_| {
+            RefreshTokenError::Transient(std::io::Error::other("auth cache lock is poisoned"))
+        })?;
+        self.persist_external_chatgpt_auth(&auth)?;
+
+        *external_guard = Some(external_auth);
+        self.replace_cached_auth(&mut cached, Some(auth));
+        Ok(())
     }
 
-    pub fn clear_external_auth(&self) {
-        if let Ok(mut external_auth) = self.external_auth.write()
-            && external_auth.take().is_some()
-        {
-            self.set_cached_auth(/*new_auth*/ None);
+    pub async fn clear_external_auth(&self) -> Result<(), RefreshTokenError> {
+        let _auth_epoch = self.acquire_auth_epoch_write().await;
+        let _refresh_guard = self.refresh_lock.acquire().await.map_err(|_| {
+            RefreshTokenError::Transient(std::io::Error::other("auth refresh lock is closed"))
+        })?;
+        self.clear_external_auth_locked()
+    }
+
+    fn clear_external_auth_locked(&self) -> Result<(), RefreshTokenError> {
+        let mut external_auth = self.external_auth.write().map_err(|_| {
+            RefreshTokenError::Transient(std::io::Error::other("external auth lock is poisoned"))
+        })?;
+        let mut cached = self.inner.write().map_err(|_| {
+            RefreshTokenError::Transient(std::io::Error::other("auth cache lock is poisoned"))
+        })?;
+        if external_auth.is_some() {
+            *external_auth = None;
+            self.replace_cached_auth(&mut cached, /*new_auth*/ None);
         }
+        Ok(())
     }
 
     pub fn set_forced_chatgpt_workspace_id(&self, workspace_id: Option<Vec<String>>) {
@@ -2621,6 +3349,11 @@ impl AuthManager {
     /// we can assume that the source already refreshed it. Otherwise, ask the
     /// token authority to refresh.
     pub async fn refresh_token(&self) -> Result<(), RefreshTokenError> {
+        if self.has_external_auth() {
+            return self
+                .refresh_external_auth(ExternalAuthRefreshReason::Unauthorized)
+                .await;
+        }
         let _refresh_guard = self.refresh_lock.acquire().await.map_err(|_| {
             RefreshTokenError::Permanent(RefreshTokenFailedError::new(
                 RefreshTokenFailedReason::Other,
@@ -2653,6 +3386,7 @@ impl AuthManager {
                     REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE.to_string(),
                 )))
             }
+            ReloadOutcome::Failed(err) => Err(err),
         }
     }
 
@@ -2660,6 +3394,11 @@ impl AuthManager {
     /// it and update the shared cache. If the token refresh fails, returns the
     /// error to the caller.
     pub async fn refresh_token_from_authority(&self) -> Result<(), RefreshTokenError> {
+        if self.has_external_auth() {
+            return self
+                .refresh_external_auth(ExternalAuthRefreshReason::Unauthorized)
+                .await;
+        }
         let _refresh_guard = self.refresh_lock.acquire().await.map_err(|_| {
             RefreshTokenError::Permanent(RefreshTokenFailedError::new(
                 RefreshTokenFailedReason::Other,
@@ -2681,27 +3420,29 @@ impl AuthManager {
         }
 
         let attempted_auth = auth.clone();
-        let result = if self.has_external_auth() {
-            self.refresh_external_auth(ExternalAuthRefreshReason::Unauthorized)
-                .await
-        } else {
-            match auth {
-                CodexAuth::Chatgpt(chatgpt_auth) => {
-                    let token_data = chatgpt_auth.current_token_data().ok_or_else(|| {
-                        RefreshTokenError::Transient(std::io::Error::other(
-                            "Token data is not available.",
-                        ))
-                    })?;
-                    self.refresh_and_persist_chatgpt_token(&chatgpt_auth, token_data.refresh_token)
-                        .await
-                }
-                CodexAuth::ApiKey(_)
-                | CodexAuth::ChatgptAuthTokens(_)
-                | CodexAuth::Headers(_)
-                | CodexAuth::AgentIdentity(_)
-                | CodexAuth::PersonalAccessToken(_)
-                | CodexAuth::BedrockApiKey(_) => Ok(()),
+        // An external provider can be installed after the public entry point's
+        // initial check but before this semaphore is acquired. Its install is
+        // itself serialized by the semaphore, so the newly published auth is
+        // already the freshest state and this attempt has nothing to do.
+        if self.has_external_auth() {
+            return Ok(());
+        }
+        let result = match auth {
+            CodexAuth::Chatgpt(chatgpt_auth) => {
+                let token_data = chatgpt_auth.current_token_data().ok_or_else(|| {
+                    RefreshTokenError::Transient(std::io::Error::other(
+                        "Token data is not available.",
+                    ))
+                })?;
+                self.refresh_and_persist_chatgpt_token(&chatgpt_auth, token_data.refresh_token)
+                    .await
             }
+            CodexAuth::ApiKey(_)
+            | CodexAuth::ChatgptAuthTokens(_)
+            | CodexAuth::Headers(_)
+            | CodexAuth::AgentIdentity(_)
+            | CodexAuth::PersonalAccessToken(_)
+            | CodexAuth::BedrockApiKey(_) => Ok(()),
         };
         if let Err(RefreshTokenError::Permanent(error)) = &result {
             self.record_permanent_refresh_failure_if_unchanged(&attempted_auth, error);
@@ -2714,18 +3455,31 @@ impl AuthManager {
     /// reloads the in‑memory auth cache so callers immediately observe the
     /// unauthenticated state.
     pub async fn logout(&self) -> std::io::Result<bool> {
+        let _auth_epoch = self.acquire_auth_epoch_write().await;
+        let _refresh_guard = self
+            .refresh_lock
+            .acquire()
+            .await
+            .map_err(std::io::Error::other)?;
+        let auth_home = self.auth_home();
         let removed = logout_all_stores(
-            &self.codex_home,
+            &auth_home,
             self.auth_credentials_store_mode,
             self.keyring_backend_kind,
         )?;
         // Always reload to clear any cached auth (even if file absent).
-        self.clear_external_auth();
-        self.reload().await;
+        self.clear_external_auth_locked()?;
+        self.reload_allowing_identity_change().await;
         Ok(removed)
     }
 
     pub async fn logout_with_revoke(&self) -> std::io::Result<bool> {
+        let _auth_epoch = self.acquire_auth_epoch_write().await;
+        let _refresh_guard = self
+            .refresh_lock
+            .acquire()
+            .await
+            .map_err(std::io::Error::other)?;
         let auth_dot_json = self
             .auth_cached()
             .and_then(|auth| auth.get_current_auth_json());
@@ -2733,14 +3487,15 @@ impl AuthManager {
         {
             tracing::warn!("failed to revoke auth tokens during logout: {err}");
         }
+        let auth_home = self.auth_home();
         let result = logout_all_stores(
-            &self.codex_home,
+            &auth_home,
             self.auth_credentials_store_mode,
             self.keyring_backend_kind,
         )?;
         // Always reload to clear any cached auth (even if file absent).
-        self.clear_external_auth();
-        self.reload().await;
+        self.clear_external_auth_locked()?;
+        self.reload_allowing_identity_change().await;
         Ok(result)
     }
 
@@ -2792,10 +3547,9 @@ impl AuthManager {
                 "external auth is not configured",
             )));
         };
-        let previous_account_id = self
-            .auth_cached()
-            .as_ref()
-            .and_then(CodexAuth::get_account_id);
+        let auth_revision = *self.auth_change_tx.borrow();
+        let previous_auth = self.auth_cached();
+        let previous_account_id = previous_auth.as_ref().and_then(CodexAuth::get_account_id);
         let context = ExternalAuthRefreshContext {
             reason,
             previous_account_id,
@@ -2804,13 +3558,68 @@ impl AuthManager {
         let refreshed = external_auth
             .refresh(context)
             .await
-            .map_err(RefreshTokenError::Transient)?;
-        self.validate_external_auth(&refreshed)?;
-        self.commit_external_auth(refreshed)?;
-        Ok(())
+            .map_err(RefreshTokenError::Transient)
+            .and_then(|auth| {
+                self.validate_external_auth(&auth)?;
+                Ok(auth)
+            });
+        let _refresh_guard = self.refresh_lock.acquire().await.map_err(|_| {
+            RefreshTokenError::Transient(std::io::Error::other("auth refresh lock is closed"))
+        })?;
+        let Some(current_external_auth) = self.external_auth() else {
+            tracing::info!("Discarding external auth refresh from a removed provider");
+            return Ok(());
+        };
+        if !Arc::ptr_eq(&external_auth, &current_external_auth)
+            || *self.auth_change_tx.borrow() != auth_revision
+        {
+            tracing::info!("Discarding stale external auth refresh result");
+            return Ok(());
+        }
+        let refreshed = refreshed?;
+        let result = self.commit_external_auth_refresh(refreshed);
+        if let Err(RefreshTokenError::Permanent(error)) = &result
+            && let Some(attempted_auth) = previous_auth.as_ref()
+        {
+            self.record_permanent_refresh_failure_if_unchanged(attempted_auth, error);
+        }
+        result.map(|_| ())
     }
 
-    fn commit_external_auth(&self, auth: CodexAuth) -> Result<(), RefreshTokenError> {
+    fn external_auths_same_identity(a: &CodexAuth, b: &CodexAuth) -> bool {
+        if a.api_auth_mode() != b.api_auth_mode() {
+            return false;
+        }
+        match a.api_auth_mode() {
+            AuthMode::Chatgpt
+            | AuthMode::ChatgptAuthTokens
+            | AuthMode::AgentIdentity
+            | AuthMode::PersonalAccessToken => a
+                .get_account_id()
+                .zip(b.get_account_id())
+                .is_some_and(|(a, b)| a == b),
+            // The provider instance is the stable identity for opaque bearer
+            // and header credentials. Replacing that provider is epoch-
+            // exclusive in `set_external_auth`.
+            AuthMode::ApiKey | AuthMode::Headers | AuthMode::BedrockApiKey => true,
+        }
+    }
+
+    fn commit_external_auth_refresh(&self, auth: CodexAuth) -> Result<bool, RefreshTokenError> {
+        let Some(current) = self.auth_cached() else {
+            return Ok(self.set_cached_auth(Some(auth)));
+        };
+        if !Self::external_auths_same_identity(&current, &auth) {
+            return Err(RefreshTokenError::Permanent(RefreshTokenFailedError::new(
+                RefreshTokenFailedReason::Other,
+                "external auth refresh changed account identity".to_string(),
+            )));
+        }
+        self.persist_external_chatgpt_auth(&auth)?;
+        Ok(self.set_cached_auth_preserving_identity(auth))
+    }
+
+    fn persist_external_chatgpt_auth(&self, auth: &CodexAuth) -> Result<(), RefreshTokenError> {
         if auth.is_external_chatgpt_tokens() {
             let auth_dot_json = auth.get_current_auth_json().ok_or_else(|| {
                 RefreshTokenError::Transient(std::io::Error::other(
@@ -2827,8 +3636,6 @@ impl AuthManager {
             )
             .map_err(RefreshTokenError::Transient)?;
         }
-
-        self.set_cached_auth(Some(auth));
         Ok(())
     }
 
@@ -2850,18 +3657,75 @@ impl AuthManager {
         auth: &ChatgptAuth,
         refresh_token: String,
     ) -> Result<(), RefreshTokenError> {
-        let refresh_response = request_chatgpt_token_refresh(refresh_token, auth.client()).await?;
+        let expected_auth = auth.current_auth_json().ok_or_else(|| {
+            RefreshTokenError::Transient(std::io::Error::other("Token data is not available."))
+        })?;
+        let expected_account_id = expected_auth
+            .tokens
+            .as_ref()
+            .and_then(|token_data| token_data.account_id.clone());
+        let refresh_response = match request_chatgpt_token_refresh(refresh_token, auth.client())
+            .await
+        {
+            Ok(response) => response,
+            Err(refresh_error) => {
+                return match self
+                    .reload_if_account_id_matches(expected_account_id.as_deref())
+                    .await
+                {
+                    ReloadOutcome::ReloadedChanged => {
+                        tracing::info!(
+                            "Ignoring a refresh failure because another process rotated the selected credentials."
+                        );
+                        Ok(())
+                    }
+                    ReloadOutcome::ReloadedNoChange => Err(refresh_error),
+                    ReloadOutcome::Skipped => {
+                        Err(RefreshTokenError::Permanent(RefreshTokenFailedError::new(
+                            RefreshTokenFailedReason::Other,
+                            REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE.to_string(),
+                        )))
+                    }
+                    ReloadOutcome::Failed(err) => Err(err),
+                };
+            }
+        };
 
-        persist_tokens(
-            auth.storage(),
-            refresh_response.id_token,
-            refresh_response.access_token,
-            refresh_response.refresh_token,
-        )
-        .map_err(RefreshTokenError::from)?;
-        self.reload().await;
+        let storage = Arc::clone(auth.storage());
+        let persist_outcome = tokio::task::spawn_blocking(move || {
+            persist_tokens_if_unchanged(
+                &storage,
+                &expected_auth,
+                refresh_response.id_token,
+                refresh_response.access_token,
+                refresh_response.refresh_token,
+            )
+        })
+        .await
+        .map_err(|err| {
+            RefreshTokenError::Transient(std::io::Error::other(format!(
+                "auth persistence task failed: {err}"
+            )))
+        })??;
 
-        Ok(())
+        let reload_outcome = self
+            .reload_if_account_id_matches(expected_account_id.as_deref())
+            .await;
+        if persist_outcome == PersistTokensIfUnchanged::SourceChanged {
+            tracing::info!(
+                "Discarded a stale token refresh response because auth storage changed while the request was in flight."
+            );
+        }
+        match reload_outcome {
+            ReloadOutcome::ReloadedChanged | ReloadOutcome::ReloadedNoChange => Ok(()),
+            ReloadOutcome::Skipped => {
+                Err(RefreshTokenError::Permanent(RefreshTokenFailedError::new(
+                    RefreshTokenFailedReason::Other,
+                    REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE.to_string(),
+                )))
+            }
+            ReloadOutcome::Failed(err) => Err(err),
+        }
     }
 }
 

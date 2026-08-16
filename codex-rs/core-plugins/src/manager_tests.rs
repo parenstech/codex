@@ -59,13 +59,44 @@ use tempfile::TempDir;
 use toml::Value;
 use wiremock::Mock;
 use wiremock::MockServer;
+use wiremock::Request as WiremockRequest;
+use wiremock::Respond;
 use wiremock::ResponseTemplate;
 use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 use wiremock::matchers::query_param;
+use wiremock::matchers::query_param_is_missing;
 
 const MAX_CAPABILITY_SUMMARY_DESCRIPTION_LEN: usize = 1024;
+
+struct GatedResponse {
+    started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    response: ResponseTemplate,
+}
+
+impl Respond for GatedResponse {
+    fn respond(&self, _request: &WiremockRequest) -> ResponseTemplate {
+        if let Some(started) = self
+            .started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = started.send(());
+        }
+        if let Some(release) = self
+            .release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = release.recv();
+        }
+        self.response.clone()
+    }
+}
 
 fn unrestricted_config_layer_stack() -> ConfigLayerStack {
     ConfigLayerStack::default()
@@ -2982,6 +3013,528 @@ fn loaded_plugins_cache_invalidation_rejects_stale_load_completion() {
 }
 
 #[tokio::test]
+async fn auth_identity_rebind_invalidates_and_fences_account_scoped_plugin_state() {
+    let codex_home = TempDir::new().unwrap();
+    let manager = std::sync::Arc::new(PluginsManager::new(codex_home.path().to_path_buf()));
+
+    assert!(
+        manager
+            .rebind_auth_identity(Some("account-a".to_string()))
+            .await
+    );
+    let account_a_generation = manager.remote_auth_identity_generation();
+    manager.write_remote_installed_plugins_cache(vec![remote_installed_plugin("account-a")]);
+    let recommendations_key = RecommendedPluginsCacheKey {
+        chatgpt_base_url: "https://example.com".to_string(),
+        auth_identity_generation: account_a_generation,
+    };
+    let recommendations = RecommendedPluginsMode::Endpoint {
+        plugins: Vec::new(),
+    };
+    assert!(manager.cache_recommended_plugins_mode_if_current(
+        account_a_generation,
+        recommendations_key.clone(),
+        recommendations.clone(),
+    ));
+    let featured_key = FeaturedPluginIdsCacheKey {
+        chatgpt_base_url: "https://example.com".to_string(),
+        account_id: Some("account-a".to_string()),
+        chatgpt_user_id: None,
+        is_workspace_account: false,
+        auth_identity_generation: account_a_generation,
+    };
+    assert!(manager.write_featured_plugin_ids_cache_if_current(
+        account_a_generation,
+        featured_key.clone(),
+        &["account-a-plugin".to_string()],
+    ));
+    let loaded_generation = manager.loaded_plugins_cache_generation();
+
+    manager
+        .remote_installed_plugins_cache_refresh_state
+        .write()
+        .expect("refresh state lock")
+        .in_flight = true;
+    manager.schedule_remote_installed_plugins_cache_refresh(
+        RemoteInstalledPluginsCacheRefreshRequest {
+            service_config: RemotePluginServiceConfig::new(
+                "https://example.com".to_string(),
+                test_http_client_factory(),
+            ),
+            auth: None,
+            auth_identity_generation: account_a_generation,
+            auth_epoch_fence: None,
+            notify: RemoteInstalledPluginsCacheRefreshNotify::IfCacheChanged,
+            on_effective_plugins_changed: None,
+            change: EffectivePluginsChange::default(),
+        },
+    );
+    {
+        let mut state = manager
+            .remote_installed_plugin_bundle_sync_state
+            .write()
+            .expect("bundle sync state lock");
+        state.in_flight = true;
+        state.requested = Some(RemoteInstalledPluginBundleSyncRequest {
+            service_config: RemotePluginServiceConfig::new(
+                "https://example.com".to_string(),
+                test_http_client_factory(),
+            ),
+            auth: None,
+            auth_identity_generation: account_a_generation,
+            auth_epoch_fence: None,
+            on_effective_plugins_changed: None,
+        });
+    }
+    assert!(
+        manager
+            .remote_installed_plugins_cache_refresh_state
+            .read()
+            .expect("refresh state lock")
+            .requested
+            .is_some()
+    );
+
+    assert!(
+        manager
+            .rebind_auth_identity(Some("account-b".to_string()))
+            .await
+    );
+    let account_b_generation = manager.remote_auth_identity_generation();
+    assert_ne!(account_a_generation, account_b_generation);
+    assert!(
+        manager
+            .remote_installed_plugins_cache
+            .read()
+            .expect("remote installed cache lock")
+            .is_none()
+    );
+    assert!(
+        manager
+            .remote_installed_plugin_bundle_sync_state
+            .read()
+            .expect("bundle sync state lock")
+            .requested
+            .is_none()
+    );
+    assert!(
+        manager
+            .remote_installed_plugins_cache_refresh_state
+            .read()
+            .expect("refresh state lock")
+            .requested
+            .is_none()
+    );
+    assert_eq!(
+        manager.cached_recommended_plugins_mode(&recommendations_key),
+        None
+    );
+    assert!(!manager.write_featured_plugin_ids_cache_if_current(
+        account_a_generation,
+        featured_key,
+        &["stale-account-a-plugin".to_string()],
+    ));
+    assert!(
+        manager
+            .featured_plugin_ids_cache
+            .read()
+            .expect("featured cache lock")
+            .is_none()
+    );
+    assert_ne!(manager.loaded_plugins_cache_generation(), loaded_generation);
+
+    let callback_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let callback: EffectivePluginsChangedCallback = {
+        let callback_count = std::sync::Arc::clone(&callback_count);
+        std::sync::Arc::new(move |_change| {
+            callback_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
+    };
+    assert!(
+        !manager
+            .publish_remote_installed_plugins_if_current(
+                account_a_generation,
+                vec![remote_installed_plugin("stale-account-a")],
+                RemoteInstalledPluginsCacheRefreshNotify::AfterSuccessfulRefresh,
+                Some(callback),
+                EffectivePluginsChange::default(),
+            )
+            .await
+    );
+    assert_eq!(callback_count.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(!manager.cache_recommended_plugins_mode_if_current(
+        account_a_generation,
+        recommendations_key,
+        recommendations,
+    ));
+    assert!(
+        manager
+            .remote_installed_plugins_cache
+            .read()
+            .expect("remote installed cache lock")
+            .is_none()
+    );
+
+    manager.write_remote_installed_plugins_cache(vec![remote_installed_plugin("account-b")]);
+    assert!(
+        !manager
+            .rebind_auth_identity(Some("account-b".to_string()))
+            .await
+    );
+    assert_eq!(
+        manager.remote_auth_identity_generation(),
+        account_b_generation
+    );
+    assert!(
+        manager
+            .remote_installed_plugins_cache
+            .read()
+            .expect("remote installed cache lock")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn auth_identity_rebind_waits_for_remote_bundle_mutation_fence() {
+    let codex_home = TempDir::new().unwrap();
+    let manager = std::sync::Arc::new(PluginsManager::new(codex_home.path().to_path_buf()));
+    manager
+        .rebind_auth_identity(Some("account-a".to_string()))
+        .await;
+    let bundle_guard = manager
+        .remote_installed_plugin_bundle_sync_lock
+        .lock()
+        .await;
+    let (attempted_tx, attempted_rx) = tokio::sync::oneshot::channel();
+    let (completed_tx, mut completed_rx) = tokio::sync::oneshot::channel();
+    let rebind_manager = std::sync::Arc::clone(&manager);
+    tokio::spawn(async move {
+        attempted_tx.send(()).expect("signal rebind attempt");
+        let changed = rebind_manager
+            .rebind_auth_identity(Some("account-b".to_string()))
+            .await;
+        completed_tx
+            .send(changed)
+            .expect("signal rebind completion");
+    });
+
+    attempted_rx.await.expect("rebind task started");
+    tokio::task::yield_now().await;
+    assert!(matches!(
+        completed_rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    drop(bundle_guard);
+    assert!(completed_rx.await.expect("rebind completed"));
+    assert_eq!(
+        manager
+            .remote_auth_identity
+            .read()
+            .expect("identity lock")
+            .account_id
+            .as_deref(),
+        Some("account-b")
+    );
+}
+
+#[tokio::test]
+async fn effective_plugins_epoch_blocks_remote_cache_publication_and_callback() {
+    let codex_home = TempDir::new().unwrap();
+    let manager = std::sync::Arc::new(PluginsManager::new(codex_home.path().to_path_buf()));
+    manager
+        .rebind_auth_identity(Some("account-a".to_string()))
+        .await;
+    let auth_identity_generation = manager.remote_auth_identity_generation();
+    let effective_plugins_generation = manager.effective_plugins_generation();
+    let effective_plugins_read = manager.acquire_effective_plugins_epoch_read().await;
+    assert_eq!(
+        effective_plugins_read.generation(),
+        effective_plugins_generation
+    );
+    let (callback_tx, mut callback_rx) = tokio::sync::oneshot::channel();
+    let callback_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(callback_tx)));
+    let callback: EffectivePluginsChangedCallback = {
+        let callback_tx = std::sync::Arc::clone(&callback_tx);
+        let callback_manager = std::sync::Arc::clone(&manager);
+        std::sync::Arc::new(move |_change| {
+            if let Some(callback_tx) = callback_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = callback_tx.send(callback_manager.effective_plugins_generation());
+            }
+        })
+    };
+    let (publication_started_tx, publication_started_rx) = tokio::sync::oneshot::channel();
+    let publication_manager = std::sync::Arc::clone(&manager);
+    let publication = tokio::spawn(async move {
+        publication_started_tx
+            .send(())
+            .expect("signal publication attempt");
+        publication_manager
+            .publish_remote_installed_plugins_if_current(
+                auth_identity_generation,
+                vec![remote_installed_plugin("account-a")],
+                RemoteInstalledPluginsCacheRefreshNotify::AfterSuccessfulRefresh,
+                Some(callback),
+                EffectivePluginsChange::default(),
+            )
+            .await
+    });
+
+    publication_started_rx
+        .await
+        .expect("publication task started");
+    tokio::task::yield_now().await;
+    assert!(
+        manager
+            .remote_installed_plugins_cache
+            .read()
+            .expect("remote installed cache lock")
+            .is_none()
+    );
+    assert!(matches!(
+        callback_rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    assert_eq!(
+        manager.effective_plugins_generation(),
+        effective_plugins_generation
+    );
+
+    drop(effective_plugins_read);
+    assert!(publication.await.expect("publication completed"));
+    let callback_generation = callback_rx.await.expect("callback published");
+    assert!(callback_generation > effective_plugins_generation);
+    assert!(!PluginsManager::effective_plugins_generation_is_stable(
+        callback_generation
+    ));
+    let committed_read = manager.acquire_effective_plugins_epoch_read().await;
+    assert_eq!(
+        committed_read.generation(),
+        manager.effective_plugins_generation()
+    );
+    assert!(PluginsManager::effective_plugins_generation_is_stable(
+        committed_read.generation()
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_remote_worker_holds_independent_auth_epoch_through_callback() {
+    let codex_home = TempDir::new().unwrap();
+    write_file(
+        &codex_home.path().join(CONFIG_TOML_FILE),
+        r#"[features]
+plugins = true
+"#,
+    );
+    let server = MockServer::start().await;
+    let installed_response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "plugins": [],
+        "pagination": {"next_page_token": null},
+    }));
+    let (request_started_tx, request_started_rx) = tokio::sync::oneshot::channel();
+    let (request_release_tx, request_release_rx) = std::sync::mpsc::channel();
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/installed"))
+        .and(query_param("scope", "GLOBAL"))
+        .and(query_param_is_missing("includeDownloadUrls"))
+        .respond_with(GatedResponse {
+            started: std::sync::Mutex::new(Some(request_started_tx)),
+            release: std::sync::Mutex::new(Some(request_release_rx)),
+            response: installed_response.clone(),
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    for scope in ["USER", "WORKSPACE"] {
+        Mock::given(method("GET"))
+            .and(path("/backend-api/ps/plugins/installed"))
+            .and(query_param("scope", scope))
+            .and(query_param_is_missing("includeDownloadUrls"))
+            .respond_with(installed_response.clone())
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/installed"))
+        .and(query_param("includeDownloadUrls", "true"))
+        .respond_with(installed_response)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/plugins/featured"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+
+    let mut config = load_config(codex_home.path(), codex_home.path()).await;
+    config.chatgpt_base_url = format!("{}/backend-api", server.uri());
+    let manager = std::sync::Arc::new(PluginsManager::new(codex_home.path().to_path_buf()));
+    let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+    let auth_manager = AuthManager::from_auth_for_testing(auth.clone());
+    manager
+        .rebind_auth_identity(Some("account_id".to_string()))
+        .await;
+
+    let (callback_started_tx, callback_started_rx) = tokio::sync::oneshot::channel();
+    let callback_started_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(callback_started_tx)));
+    let (callback_release_tx, callback_release_rx) = std::sync::mpsc::channel();
+    let callback_release_rx = std::sync::Arc::new(std::sync::Mutex::new(Some(callback_release_rx)));
+    let callback: EffectivePluginsChangedCallback = {
+        let callback_started_tx = std::sync::Arc::clone(&callback_started_tx);
+        let callback_release_rx = std::sync::Arc::clone(&callback_release_rx);
+        std::sync::Arc::new(move |_change| {
+            if let Some(callback_started_tx) = callback_started_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = callback_started_tx.send(());
+            }
+            if let Some(callback_release_rx) = callback_release_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = callback_release_rx.recv();
+            }
+        })
+    };
+    manager.maybe_start_account_scoped_plugin_startup_tasks_for_config(
+        &config,
+        std::sync::Arc::clone(&auth_manager),
+        Some(auth),
+        Some(callback),
+    );
+    request_started_rx
+        .await
+        .expect("installed request reached the server");
+
+    let (writer_attempted_tx, writer_attempted_rx) = tokio::sync::oneshot::channel();
+    let (writer_completed_tx, mut writer_completed_rx) = tokio::sync::oneshot::channel();
+    let writer_auth_manager = std::sync::Arc::clone(&auth_manager);
+    let writer_plugins_manager = std::sync::Arc::clone(&manager);
+    tokio::spawn(async move {
+        writer_attempted_tx.send(()).expect("signal writer attempt");
+        let _auth_epoch_write = writer_auth_manager.acquire_auth_epoch_write().await;
+        let changed = writer_plugins_manager
+            .rebind_auth_identity(Some("account-d".to_string()))
+            .await;
+        writer_completed_tx
+            .send(changed)
+            .expect("signal writer completion");
+    });
+    writer_attempted_rx.await.expect("writer task started");
+    tokio::task::yield_now().await;
+    assert!(matches!(
+        writer_completed_rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    request_release_tx
+        .send(())
+        .expect("release installed response");
+    callback_started_rx
+        .await
+        .expect("effective plugins callback started");
+    assert!(matches!(
+        writer_completed_rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    callback_release_tx.send(()).expect("release callback");
+    assert!(writer_completed_rx.await.expect("writer completed"));
+    assert_eq!(
+        manager
+            .remote_auth_identity
+            .read()
+            .expect("identity lock")
+            .account_id
+            .as_deref(),
+        Some("account-d")
+    );
+    assert!(
+        manager
+            .remote_installed_plugins_cache
+            .read()
+            .expect("remote installed cache lock")
+            .is_none()
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn remote_installed_refresh_queue_rejects_stale_account_generation() {
+    let codex_home = TempDir::new().unwrap();
+    let manager = std::sync::Arc::new(PluginsManager::new(codex_home.path().to_path_buf()));
+    manager
+        .rebind_auth_identity(Some("account-a".to_string()))
+        .await;
+    let account_a_generation = manager.remote_auth_identity_generation();
+    manager
+        .remote_installed_plugins_cache_refresh_state
+        .write()
+        .expect("refresh state lock")
+        .in_flight = true;
+
+    manager
+        .rebind_auth_identity(Some("account-b".to_string()))
+        .await;
+    let account_b_generation = manager.remote_auth_identity_generation();
+    let request =
+        |auth_identity_generation, plugin_name: &str| RemoteInstalledPluginsCacheRefreshRequest {
+            service_config: RemotePluginServiceConfig::new(
+                "https://example.com".to_string(),
+                test_http_client_factory(),
+            ),
+            auth: None,
+            auth_identity_generation,
+            auth_epoch_fence: None,
+            notify: RemoteInstalledPluginsCacheRefreshNotify::IfCacheChanged,
+            on_effective_plugins_changed: None,
+            change: EffectivePluginsChange {
+                materialized_remote_plugins: vec![RemotePluginMaterialization {
+                    plugin_id: PluginId::new(
+                        plugin_name.to_string(),
+                        REMOTE_WORKSPACE_MARKETPLACE_NAME.to_string(),
+                    )
+                    .expect("valid plugin id"),
+                    scope: crate::remote::RemotePluginScope::Workspace,
+                    discoverability: None,
+                    authenticated_account_id: Some(plugin_name.to_string()),
+                }],
+            },
+        };
+
+    manager.schedule_remote_installed_plugins_cache_refresh(request(
+        account_b_generation,
+        "account-b",
+    ));
+    manager.schedule_remote_installed_plugins_cache_refresh(request(
+        account_a_generation,
+        "account-a",
+    ));
+
+    let state = manager
+        .remote_installed_plugins_cache_refresh_state
+        .read()
+        .expect("refresh state lock");
+    let pending = state.requested.as_ref().expect("account B request queued");
+    assert_eq!(pending.auth_identity_generation, account_b_generation);
+    assert_eq!(
+        pending
+            .change
+            .materialized_remote_plugins
+            .iter()
+            .map(|materialization| materialization.plugin_id.plugin_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["account-b"]
+    );
+}
+
+#[tokio::test]
 async fn load_plugins_rejects_invalid_plugin_keys() {
     let codex_home = TempDir::new().unwrap();
     let plugin_root = codex_home
@@ -5498,7 +6051,8 @@ plugins = true
     config.chatgpt_base_url = server.uri();
     let manager = std::sync::Arc::new(PluginsManager::new(tmp.path().to_path_buf()));
     let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
-    let cache_key = recommended_plugins_cache_key(&config);
+    let cache_key =
+        recommended_plugins_cache_key(&config, manager.remote_auth_identity_generation());
 
     manager.maybe_start_remote_plugin_caches_refresh(
         &config,
@@ -5767,6 +6321,65 @@ plugins = true
         RecommendedPluginsMode::Endpoint {
             plugins: Vec::new()
         }
+    );
+}
+
+#[tokio::test]
+async fn failed_recommendation_refresh_for_new_identity_leaves_cache_empty() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_file(
+        &tmp.path().join(CONFIG_TOML_FILE),
+        r#"[features]
+plugins = true
+"#,
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ps/plugins/suggested"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("unavailable"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut config = load_config(tmp.path(), tmp.path()).await;
+    config.chatgpt_base_url = server.uri();
+    let manager = PluginsManager::new(tmp.path().to_path_buf());
+
+    manager
+        .rebind_auth_identity(Some("account-a".to_string()))
+        .await;
+    let account_a_generation = manager.remote_auth_identity_generation();
+    assert!(manager.cache_recommended_plugins_mode_if_current(
+        account_a_generation,
+        recommended_plugins_cache_key(&config, account_a_generation),
+        RecommendedPluginsMode::Endpoint {
+            plugins: Vec::new(),
+        },
+    ));
+
+    let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+    manager
+        .rebind_auth_identity(Some("account_id".to_string()))
+        .await;
+    let account_b_generation = manager.remote_auth_identity_generation();
+    assert_eq!(
+        manager
+            .recommended_plugins_mode_for_config(&config, Some(&auth))
+            .await,
+        RecommendedPluginsMode::Legacy
+    );
+    assert_eq!(
+        manager.cached_recommended_plugins_mode(&recommended_plugins_cache_key(
+            &config,
+            account_b_generation,
+        )),
+        None
+    );
+    assert!(
+        manager
+            .recommended_plugins_cache
+            .read()
+            .expect("recommendations cache lock")
+            .is_empty()
     );
 }
 
@@ -6607,6 +7220,8 @@ fn remote_installed_plugins_cache_refresh_coalesces_materializations() {
                 test_http_client_factory(),
             ),
             auth: None,
+            auth_identity_generation: manager.remote_auth_identity_generation(),
+            auth_epoch_fence: None,
             notify: RemoteInstalledPluginsCacheRefreshNotify::IfCacheChanged,
             on_effective_plugins_changed: Some(on_effective_plugins_changed),
             change,

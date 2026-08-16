@@ -117,16 +117,28 @@ pub(crate) async fn list_tool_suggest_discoverable_tools_with_auth(
 pub async fn list_cached_accessible_connectors_from_mcp_tools(
     config: &Config,
 ) -> Option<Vec<AppInfo>> {
+    if crate::turn_auth::managed_turn_auth_configured() {
+        return Some(Vec::new());
+    }
     let auth_manager =
         AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await;
     let auth = auth_manager.auth().await;
+    list_cached_accessible_connectors_from_mcp_tools_with_auth(config, auth.as_ref())
+}
+
+/// Reads the connector snapshot for the caller's exact already-selected auth.
+/// This never constructs an AuthManager or refreshes credentials.
+pub fn list_cached_accessible_connectors_from_mcp_tools_with_auth(
+    config: &Config,
+    auth: Option<&CodexAuth>,
+) -> Option<Vec<AppInfo>> {
     if !config
         .features
-        .apps_enabled_for_auth(auth.as_ref().is_some_and(CodexAuth::uses_codex_backend))
+        .apps_enabled_for_auth(auth.is_some_and(CodexAuth::uses_codex_backend))
     {
         return Some(Vec::new());
     }
-    let cache_key = accessible_connectors_cache_key(config, auth.as_ref());
+    let cache_key = accessible_connectors_cache_key(config, auth);
     read_cached_accessible_connectors(&cache_key)
 }
 
@@ -185,13 +197,24 @@ pub async fn list_accessible_connectors_from_mcp_tools_with_environment_manager(
     force_refetch: bool,
     environment_manager: Arc<EnvironmentManager>,
 ) -> anyhow::Result<AccessibleConnectorsStatus> {
+    if crate::turn_auth::managed_turn_auth_configured() {
+        return Ok(AccessibleConnectorsStatus {
+            connectors: Vec::new(),
+            codex_apps_ready: false,
+        });
+    }
     let plugins_manager = Arc::new(PluginsManager::new(config.codex_home.to_path_buf()));
     let mcp_manager = Arc::new(McpManager::new(plugins_manager));
+    let auth_manager =
+        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await;
+    let auth = auth_manager.auth().await;
     list_accessible_connectors_from_mcp_tools_with_mcp_manager(
         config,
         force_refetch,
         environment_manager,
         mcp_manager,
+        auth_manager,
+        auth,
     )
     .await
 }
@@ -201,10 +224,9 @@ pub async fn list_accessible_connectors_from_mcp_tools_with_mcp_manager(
     force_refetch: bool,
     environment_manager: Arc<EnvironmentManager>,
     mcp_manager: Arc<McpManager>,
+    auth_manager: Arc<AuthManager>,
+    auth: Option<CodexAuth>,
 ) -> anyhow::Result<AccessibleConnectorsStatus> {
-    let auth_manager =
-        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await;
-    let auth = auth_manager.auth().await;
     if !config
         .features
         .apps_enabled_for_auth(auth.as_ref().is_some_and(CodexAuth::uses_codex_backend))
@@ -420,15 +442,6 @@ async fn cached_directory_connectors_for_tool_suggest_with_auth(
         return Vec::new();
     }
 
-    let loaded_auth;
-    let auth = if let Some(auth) = auth {
-        Some(auth)
-    } else {
-        let auth_manager =
-            AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await;
-        loaded_auth = auth_manager.auth().await;
-        loaded_auth.as_ref()
-    };
     let Some(auth) = auth.filter(|auth| auth.uses_codex_backend()) else {
         return Vec::new();
     };

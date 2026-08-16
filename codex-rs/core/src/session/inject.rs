@@ -99,8 +99,10 @@ impl Session {
                 input,
             ));
         }
-        self.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
-            .await;
+        if !crate::turn_auth::managed_turn_auth_configured() {
+            self.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
+                .await;
+        }
         if self.input_queue.has_trigger_turn_mailbox_items().await {
             self.clear_reserved_idle_turn(&turn_state).await;
             self.maybe_start_turn_for_pending_work().await;
@@ -123,6 +125,7 @@ impl Session {
             ));
         }
 
+        let retry_input = input.clone();
         let task_input = if has_user_input {
             self.clear_connector_selection().await;
             for item in &input {
@@ -137,13 +140,22 @@ impl Session {
                 .await;
             Vec::new()
         };
-        self.start_task(
-            turn_context,
-            task_input,
-            RegularTask::new(),
-            MailboxParentProvenance::Ignore,
-        )
-        .await;
+        if self
+            .start_task(
+                turn_context,
+                task_input,
+                RegularTask::new(),
+                MailboxParentProvenance::Ignore,
+            )
+            .await
+            .is_err()
+        {
+            self.clear_reserved_idle_turn(&turn_state).await;
+            return Err(TryStartTurnIfIdleError::new(
+                TryStartTurnIfIdleRejectionReason::TurnAuthUnavailable,
+                retry_input,
+            ));
+        }
         Ok(())
     }
 

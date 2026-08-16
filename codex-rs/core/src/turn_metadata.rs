@@ -105,6 +105,7 @@ pub(crate) struct TurnMetadataState {
     enriched_workspaces: RwLock<Option<BTreeMap<String, TurnMetadataWorkspace>>>,
     code_mode_tool_names: RwLock<Option<BTreeMap<String, ToolName>>>,
     turn_started_at_unix_ms: RwLock<Option<i64>>,
+    turn_started_emitted: AtomicBool,
     responsesapi_client_metadata: RwLock<BTreeMap<String, String>>,
     user_input_requested_during_turn: AtomicBool,
     enrichment_task: Mutex<Option<JoinHandle<()>>>,
@@ -150,10 +151,19 @@ impl TurnMetadataState {
             enriched_workspaces: RwLock::new(None),
             code_mode_tool_names: RwLock::new(None),
             turn_started_at_unix_ms: RwLock::new(None),
+            turn_started_emitted: AtomicBool::new(false),
             responsesapi_client_metadata: RwLock::new(BTreeMap::new()),
             user_input_requested_during_turn: AtomicBool::new(false),
             enrichment_task: Mutex::new(None),
         }
+    }
+
+    /// Returns true exactly once for the code path responsible for durably
+    /// publishing this turn's `TurnStarted` event.
+    pub(crate) fn claim_turn_started_emission(&self) -> bool {
+        self.turn_started_emitted
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     pub(crate) fn current_meta_value_for_mcp_request(

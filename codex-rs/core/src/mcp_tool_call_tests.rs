@@ -62,6 +62,172 @@ fn annotations(
     )
 }
 
+#[test]
+fn managed_hosted_apps_ignore_shared_persistent_approval_and_cannot_create_another() {
+    let approval_mode = managed_account_scoped_approval_mode(
+        AppToolApproval::Approve,
+        /*account_scoped_server*/ true,
+        /*managed_turn_auth*/ true,
+    );
+    let policy = mcp_tool_approval_policy(
+        approval_mode,
+        /*selected_plugin_server*/ false,
+        /*account_scoped_server*/ true,
+        /*managed_turn_auth*/ true,
+    );
+
+    assert_eq!(approval_mode, AppToolApproval::Auto);
+    assert!(!policy.allow_persistent);
+    assert!(policy.account_scoped);
+    assert!(requires_mcp_tool_approval_for_mode(
+        Some(&annotations(Some(false), Some(true), Some(true))),
+        policy.mode,
+    ));
+}
+
+#[test]
+fn managed_mode_preserves_persistent_policy_for_local_custom_mcp() {
+    let approval_mode = managed_account_scoped_approval_mode(
+        AppToolApproval::Approve,
+        /*account_scoped_server*/ false,
+        /*managed_turn_auth*/ true,
+    );
+    let policy = mcp_tool_approval_policy(
+        approval_mode,
+        /*selected_plugin_server*/ false,
+        /*account_scoped_server*/ false,
+        /*managed_turn_auth*/ true,
+    );
+
+    assert_eq!(policy.mode, AppToolApproval::Approve);
+    assert!(policy.allow_persistent);
+    assert!(!policy.account_scoped);
+}
+
+#[tokio::test]
+async fn managed_chatgpt_authenticated_custom_mcp_approval_is_account_scoped() {
+    let (session, turn_context, _rx_event) = make_session_and_context_with_rx().await;
+    let mut config = approval_config(&turn_context);
+    let mut catalog = config.mcp_server_catalog.to_builder();
+    let account_server = "account_server";
+    let local_server = "local_server";
+    let mut account_config = codex_mcp::codex_apps_mcp_server_config(
+        "https://chatgpt.com",
+        /*apps_mcp_product_sku*/ None,
+        /*originator*/ None,
+    );
+    account_config.default_tools_approval_mode = Some(AppToolApproval::Approve);
+    let mut local_config = account_config.clone();
+    local_config.auth = McpServerAuth::OAuth;
+    catalog.register(codex_mcp::McpServerRegistration::from_config(
+        account_server.to_string(),
+        account_config,
+    ));
+    catalog.register(codex_mcp::McpServerRegistration::from_config(
+        local_server.to_string(),
+        local_config,
+    ));
+    config.mcp_server_catalog = catalog.build();
+
+    let account_scoped = mcp_server_is_account_scoped(&config, account_server);
+    let local_account_scoped = mcp_server_is_account_scoped(&config, local_server);
+    let persisted_account_approval = config
+        .mcp_server_catalog
+        .server(account_server)
+        .and_then(|server| server.config().default_tools_approval_mode)
+        .expect("account A approval mode should be persisted in shared MCP config");
+    let account_approval_mode = managed_account_scoped_approval_mode(
+        persisted_account_approval,
+        account_scoped,
+        /*managed_turn_auth*/ true,
+    );
+    let account_policy = mcp_tool_approval_policy(
+        account_approval_mode,
+        /*selected_plugin_server*/ false,
+        account_scoped,
+        /*managed_turn_auth*/ true,
+    );
+    let local_policy = mcp_tool_approval_policy(
+        AppToolApproval::Approve,
+        /*selected_plugin_server*/ false,
+        local_account_scoped,
+        /*managed_turn_auth*/ true,
+    );
+
+    assert!(account_scoped);
+    assert_eq!(account_policy.mode, AppToolApproval::Auto);
+    assert!(!account_policy.allow_persistent);
+    assert!(account_policy.account_scoped);
+    assert!(!local_account_scoped);
+    assert_eq!(local_policy.mode, AppToolApproval::Approve);
+    assert!(local_policy.allow_persistent);
+    assert!(!local_policy.account_scoped);
+
+    let account_key = McpToolApprovalKey {
+        server: account_server.to_string(),
+        connector_id: None,
+        tool_name: "write".to_string(),
+    };
+    let local_key = McpToolApprovalKey {
+        server: local_server.to_string(),
+        connector_id: None,
+        tool_name: "write".to_string(),
+    };
+    remember_mcp_tool_approval(&session, account_key.clone(), account_policy.account_scoped).await;
+    remember_mcp_tool_approval(&session, local_key.clone(), local_policy.account_scoped).await;
+
+    session
+        .services
+        .tool_approvals
+        .lock()
+        .await
+        .clear_account_scoped();
+
+    assert!(!mcp_tool_approval_is_remembered(&session, &account_key).await);
+    assert!(mcp_tool_approval_is_remembered(&session, &local_key).await);
+
+    {
+        let mut active_turn = session.active_turn.lock().await;
+        *active_turn = Some(ActiveTurn::default());
+    }
+    let invocation = McpInvocation {
+        server: account_server.to_string(),
+        tool: account_key.tool_name.clone(),
+        arguments: None,
+    };
+    let mut metadata = approval_metadata(
+        /*connector_id*/ None, /*connector_name*/ None,
+        /*connector_description*/ None, /*tool_title*/ None,
+        /*tool_description*/ None,
+    );
+    metadata.annotations = Some(annotations(Some(false), Some(true), Some(true)));
+    let mut approval_task = {
+        let session = Arc::clone(&session);
+        let turn_context = Arc::clone(&turn_context);
+        tokio::spawn(async move {
+            maybe_request_mcp_tool_approval(
+                &session,
+                &StepContext::for_test(Arc::clone(&turn_context)),
+                "call-account-b",
+                &invocation,
+                &HookToolName::new("mcp__account_server__write"),
+                &metadata,
+                &config,
+                account_policy,
+            )
+            .await
+        })
+    };
+
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut approval_task)
+            .await
+            .is_err(),
+        "account B must prompt instead of reusing account A's persistent or session approval"
+    );
+    approval_task.abort();
+}
+
 fn approval_metadata(
     connector_id: Option<&str>,
     connector_name: Option<&str>,
@@ -2143,7 +2309,13 @@ async fn maybe_persist_mcp_tool_approval_reloads_session_config() {
         tool_name: "calendar/list_events".to_string(),
     };
 
-    maybe_persist_mcp_tool_approval(&session, &turn_context, key.clone()).await;
+    maybe_persist_mcp_tool_approval(
+        &session,
+        &turn_context,
+        key.clone(),
+        /*account_scoped*/ true,
+    )
+    .await;
 
     let config = session.get_config().await;
     let apps_toml = config
@@ -2193,7 +2365,13 @@ async fn maybe_persist_mcp_tool_approval_reloads_session_config_for_custom_serve
         tool_name: "search".to_string(),
     };
 
-    maybe_persist_mcp_tool_approval(&session, &turn_context, key.clone()).await;
+    maybe_persist_mcp_tool_approval(
+        &session,
+        &turn_context,
+        key.clone(),
+        /*account_scoped*/ false,
+    )
+    .await;
 
     let config = session.get_config().await;
     let mcp_servers_toml = config
@@ -2248,7 +2426,13 @@ enabled = true
         tool_name: "search".to_string(),
     };
 
-    maybe_persist_mcp_tool_approval(&session, &turn_context, key.clone()).await;
+    maybe_persist_mcp_tool_approval(
+        &session,
+        &turn_context,
+        key.clone(),
+        /*account_scoped*/ false,
+    )
+    .await;
 
     let contents = std::fs::read_to_string(codex_home.join(CONFIG_TOML_FILE)).expect("read config");
     let parsed: ConfigToml = toml::from_str(&contents).expect("parse config");
@@ -2303,7 +2487,13 @@ async fn maybe_persist_mcp_tool_approval_writes_project_config_for_project_serve
         tool_name: "search".to_string(),
     };
 
-    maybe_persist_mcp_tool_approval(&session, &turn_context, key.clone()).await;
+    maybe_persist_mcp_tool_approval(
+        &session,
+        &turn_context,
+        key.clone(),
+        /*account_scoped*/ false,
+    )
+    .await;
 
     let contents = std::fs::read_to_string(project_codex_dir.join(CONFIG_TOML_FILE))
         .expect("read project config");
@@ -2638,7 +2828,7 @@ async fn permission_request_hook_runs_after_remembered_mcp_approval() {
     let remembered_key =
         session_mcp_tool_approval_key(&invocation, Some(&metadata), AppToolApproval::Auto)
             .expect("memory MCP tool should support session approval");
-    remember_mcp_tool_approval(&session, remembered_key).await;
+    remember_mcp_tool_approval(&session, remembered_key, /*account_scoped*/ false).await;
 
     let session = Arc::new(session);
     let turn_context = Arc::new(turn_context);

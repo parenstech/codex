@@ -147,6 +147,10 @@ async fn thread_settings_update(
         collaboration_mode,
         personality,
     } = thread_settings;
+    let configured_model = collaboration_mode
+        .as_ref()
+        .map(|mode| mode.model().to_string())
+        .or_else(|| model.clone());
     let collaboration_mode = match collaboration_mode {
         Some(collaboration_mode) => collaboration_mode,
         None => {
@@ -169,6 +173,7 @@ async fn thread_settings_update(
         active_permission_profile,
         windows_sandbox_level,
         collaboration_mode: Some(collaboration_mode),
+        configured_model,
         reasoning_summary: summary,
         service_tier,
         personality,
@@ -220,8 +225,10 @@ pub(super) async fn user_input_or_turn_inner(
         })
         .await;
     }
-    sess.maybe_emit_model_warnings_for_turn(current_context.as_ref())
-        .await;
+    if !crate::turn_auth::managed_turn_auth_configured() {
+        sess.maybe_emit_model_warnings_for_turn(current_context.as_ref())
+            .await;
+    }
     match sess
         .steer_input(
             items.clone(),
@@ -246,27 +253,36 @@ pub(super) async fn user_input_or_turn_inner(
                     .set_responsesapi_client_metadata(responsesapi_client_metadata);
             }
             current_context.session_telemetry.user_prompt(&items);
-            let additional_context_input = {
-                let mut state = sess.state.lock().await;
-                state.additional_context.merge(additional_context)
+            let mut task_input = if crate::turn_auth::managed_turn_auth_configured() {
+                // Keep the update uncommitted until managed auth admission has
+                // succeeded. Otherwise a broker refusal would make a retry look
+                // unchanged and silently drop this context from model input.
+                vec![TurnInput::AdditionalContext(additional_context)]
+            } else {
+                // Preserve stock Codex's immediate merge when no broker is
+                // configured; only managed admission needs the transaction.
+                let additional_context_input = {
+                    let mut state = sess.state.lock().await;
+                    state.additional_context.commit(additional_context)
+                };
+                additional_context_input
+                    .into_iter()
+                    .map(ResponseItem::from)
+                    .map(TurnInput::ResponseItem)
+                    .collect()
             };
-            let mut task_input = additional_context_input
-                .into_iter()
-                .map(ResponseItem::from)
-                .map(TurnInput::ResponseItem)
-                .collect::<Vec<_>>();
             if !items.is_empty() {
                 task_input.push(TurnInput::UserInput {
                     content: items,
                     client_id: client_user_message_id,
                 });
             }
-            sess.spawn_task(
+            sess.try_spawn_task(
                 Arc::clone(&current_context),
                 task_input,
                 crate::tasks::RegularTask::new(),
             )
-            .await;
+            .await?;
             Ok(UserMessageAdmission::Started { turn_id: sub_id })
         }
         Err(err) => {
@@ -673,8 +689,10 @@ pub async fn review(
     review_request: ReviewRequest,
 ) {
     let turn_context = sess.new_default_turn_with_sub_id(sub_id.clone()).await;
-    sess.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
-        .await;
+    if !crate::turn_auth::managed_turn_auth_configured() {
+        sess.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
+            .await;
+    }
     #[allow(deprecated)]
     match resolve_review_request(review_request, &turn_context.cwd) {
         Ok(resolved) => {

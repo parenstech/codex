@@ -65,7 +65,9 @@ impl SessionTask for ReviewTask {
         for item in input {
             match item {
                 TurnInput::UserInput { mut content, .. } => user_input.append(&mut content),
-                TurnInput::ResponseItem(_) | TurnInput::InterAgentCommunication(_) => {}
+                TurnInput::ResponseItem(_)
+                | TurnInput::InterAgentCommunication(_)
+                | TurnInput::AdditionalContext(_) => {}
             }
         }
 
@@ -134,7 +136,7 @@ async fn start_review_conversation(
     )
     .await)
         .ok()
-        .map(|(_session, io)| io.rx_event)
+        .map(|(_session, io)| io.rx_event.clone())
 }
 
 async fn process_review_events(

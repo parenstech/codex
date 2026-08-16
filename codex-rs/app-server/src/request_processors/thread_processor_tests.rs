@@ -1347,6 +1347,105 @@ mod thread_processor_behavior_tests {
     }
 
     #[tokio::test]
+    async fn connection_close_cleans_up_only_after_the_last_subscriber_and_awaits_it() -> Result<()>
+    {
+        let manager = ThreadStateManager::new();
+        let thread_id = ThreadId::from_string("f9314092-6ba5-45a2-b8ae-44a74e939cfe")?;
+        let connection_a = ConnectionId(1);
+        let connection_b = ConnectionId(2);
+
+        manager
+            .connection_initialized(connection_a, ConnectionCapabilities::default())
+            .await;
+        manager
+            .connection_initialized(connection_b, ConnectionCapabilities::default())
+            .await;
+        manager
+            .try_ensure_connection_subscribed(
+                thread_id,
+                connection_a,
+                /*experimental_raw_events*/ false,
+            )
+            .await
+            .expect("connection_a should be live");
+        manager
+            .try_ensure_connection_subscribed(
+                thread_id,
+                connection_b,
+                /*experimental_raw_events*/ false,
+            )
+            .await
+            .expect("connection_b should be live");
+
+        let cleanup_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let still_owned = manager.remove_connection(connection_a).await;
+        let calls_for_first_close = Arc::clone(&cleanup_calls);
+        cleanup_unowned_threads(still_owned, move |thread_id| {
+            let calls = Arc::clone(&calls_for_first_close);
+            async move {
+                calls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(thread_id);
+            }
+        })
+        .await;
+        assert!(
+            cleanup_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "a remaining subscriber must retain ownership of pending admission",
+        );
+
+        let unowned = manager.remove_connection(connection_b).await;
+        assert_eq!(unowned, vec![thread_id]);
+        let cleanup_entered = Arc::new(tokio::sync::Notify::new());
+        let release_cleanup = Arc::new(tokio::sync::Notify::new());
+        let cleanup_task = tokio::spawn({
+            let cleanup_calls = Arc::clone(&cleanup_calls);
+            let cleanup_entered = Arc::clone(&cleanup_entered);
+            let release_cleanup = Arc::clone(&release_cleanup);
+            async move {
+                cleanup_unowned_threads(unowned, move |thread_id| {
+                    let cleanup_calls = Arc::clone(&cleanup_calls);
+                    let cleanup_entered = Arc::clone(&cleanup_entered);
+                    let release_cleanup = Arc::clone(&release_cleanup);
+                    async move {
+                        cleanup_calls
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(thread_id);
+                        cleanup_entered.notify_one();
+                        release_cleanup.notified().await;
+                    }
+                })
+                .await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), cleanup_entered.notified())
+            .await
+            .expect("last-subscriber cleanup should start");
+        assert!(
+            !cleanup_task.is_finished(),
+            "connection close must await pending-admission cleanup",
+        );
+        release_cleanup.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), cleanup_task)
+            .await
+            .expect("cleanup should finish after release")
+            .expect("cleanup task should not panic");
+        assert_eq!(
+            *cleanup_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![thread_id],
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn adding_connection_to_thread_updates_has_connections_watcher() -> Result<()> {
         let manager = ThreadStateManager::new();
         let thread_id = ThreadId::from_string("ad7f0408-99b8-4f6e-a46f-bd0eec433370")?;

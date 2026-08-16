@@ -12,6 +12,9 @@ use codex_features::Feature;
 use codex_login::AuthKeyringBackendKind;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
+use codex_login::ExternalAuth;
+use codex_login::ExternalAuthFuture;
+use codex_login::ExternalAuthRefreshContext;
 use codex_login::auth::AgentIdentityAuthPolicy;
 use codex_login::default_client::originator;
 use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
@@ -44,6 +47,7 @@ use codex_protocol::models::ReasoningItemReasoningSummary;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::models::WebSearchAction;
 use codex_protocol::openai_models::InputModality;
+use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
@@ -99,6 +103,27 @@ const INSTALLATION_ID_FILENAME: &str = "installation_id";
 const TEST_WINDOW_ID: &str = "test-thread:0";
 const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
 
+struct StaticExternalAuth(CodexAuth);
+
+impl ExternalAuth for StaticExternalAuth {
+    fn resolve(&self) -> ExternalAuthFuture<'_, CodexAuth> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+
+    fn refresh(&self, _context: ExternalAuthRefreshContext) -> ExternalAuthFuture<'_, CodexAuth> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+}
+
+fn external_chatgpt_auth(token_suffix: &str, account_id: &str) -> CodexAuth {
+    CodexAuth::from_external_chatgpt_tokens(
+        &format!("header.e30.{token_suffix}"),
+        account_id,
+        /*chatgpt_plan_type*/ None,
+    )
+    .expect("construct external ChatGPT test auth")
+}
+
 fn test_turn_responses_metadata(
     _client: &ModelClient,
     thread_id: ThreadId,
@@ -114,6 +139,184 @@ fn test_turn_responses_metadata(
         /*parent_thread_id*/ None,
         TestCodexResponsesRequestKind::Turn,
     )
+}
+
+pub(super) fn managed_request_history_input() -> Vec<ResponseItem> {
+    serde_json::from_value(json!([
+        {
+            "type": "reasoning",
+            "id": "rs_prior-encrypted",
+            "summary": [],
+            "encrypted_content": "prior-ciphertext",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "prior-turn"}
+        },
+        {
+            "type": "reasoning",
+            "id": "rs_prior-plaintext",
+            "summary": [{"type": "summary_text", "text": "prior summary"}],
+            "encrypted_content": null,
+            "internal_chat_message_metadata_passthrough": {"turn_id": "prior-turn"}
+        },
+        {
+            "type": "message",
+            "id": "msg_missing-turn",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "missing turn id"}]
+        },
+        {
+            "type": "message",
+            "id": "msg_empty-turn",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "empty turn id"}],
+            "internal_chat_message_metadata_passthrough": {"turn_id": ""}
+        },
+        {
+            "type": "function_call",
+            "id": "fc_prior-call",
+            "name": "prior_tool",
+            "arguments": "{}",
+            "call_id": "prior-call-id",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "prior-turn"}
+        },
+        {
+            "type": "function_call_output",
+            "id": "fco_prior-output",
+            "call_id": "prior-call-id",
+            "output": "prior output",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "prior-turn"}
+        },
+        {
+            "type": "reasoning",
+            "id": "rs_current-encrypted",
+            "summary": [],
+            "encrypted_content": "current-ciphertext",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "current-turn"}
+        },
+        {
+            "type": "function_call",
+            "id": "fc_current-call",
+            "name": "current_tool",
+            "arguments": "{}",
+            "call_id": "current-call-id",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "current-turn"}
+        },
+        {
+            "type": "function_call_output",
+            "id": "fco_current-output",
+            "call_id": "current-call-id",
+            "output": "current output",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "current-turn"}
+        }
+    ]))
+    .expect("managed history fixture should deserialize")
+}
+
+pub(super) fn expected_managed_request_history() -> serde_json::Value {
+    json!([
+        {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "prior summary"}],
+            "content": null,
+            "encrypted_content": null,
+            "internal_chat_message_metadata_passthrough": {"turn_id": "prior-turn"}
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "missing turn id"}]
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "empty turn id"}],
+            "internal_chat_message_metadata_passthrough": {"turn_id": ""}
+        },
+        {
+            "type": "function_call",
+            "name": "prior_tool",
+            "arguments": "{}",
+            "call_id": "prior-call-id",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "prior-turn"}
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "prior-call-id",
+            "output": "prior output",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "prior-turn"}
+        },
+        {
+            "type": "reasoning",
+            "id": "rs_current-encrypted",
+            "summary": [],
+            "content": null,
+            "encrypted_content": "current-ciphertext",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "current-turn"}
+        },
+        {
+            "type": "function_call",
+            "id": "fc_current-call",
+            "name": "current_tool",
+            "arguments": "{}",
+            "call_id": "current-call-id",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "current-turn"}
+        },
+        {
+            "type": "function_call_output",
+            "id": "fco_current-output",
+            "call_id": "current-call-id",
+            "output": "current output",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "current-turn"}
+        }
+    ])
+}
+
+pub(super) fn expected_sanitized_resumed_history() -> serde_json::Value {
+    json!([
+        {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "prior summary"}],
+            "content": null,
+            "encrypted_content": null,
+            "internal_chat_message_metadata_passthrough": {"turn_id": "prior-turn"}
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "missing turn id"}]
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "empty turn id"}],
+            "internal_chat_message_metadata_passthrough": {"turn_id": ""}
+        },
+        {
+            "type": "function_call",
+            "name": "prior_tool",
+            "arguments": "{}",
+            "call_id": "prior-call-id",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "prior-turn"}
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "prior-call-id",
+            "output": "prior output",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "prior-turn"}
+        },
+        {
+            "type": "function_call",
+            "name": "current_tool",
+            "arguments": "{}",
+            "call_id": "current-call-id",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "current-turn"}
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "current-call-id",
+            "output": "current output",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "current-turn"}
+        }
+    ])
 }
 
 #[expect(clippy::unwrap_used)]
@@ -1473,6 +1676,231 @@ async fn send_provider_auth_request(server: &MockServer, auth: ModelProviderAuth
 
 #[expect(clippy::unwrap_used)]
 async fn send_request_with_provider(provider: ModelProviderInfo) {
+    let mut prompt = Prompt::default();
+    prompt.input.push(ResponseItem::Message {
+        id: None,
+        role: "user".to_string(),
+        content: vec![ContentItem::InputText {
+            text: "hello".to_string(),
+        }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    });
+    send_prompt_with_provider(
+        provider, prompt, /*turn_id*/ None,
+        /*managed_request_history_sanitization*/ false,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_request_history_http_only_sanitizes_after_account_change() {
+    skip_if_no_network!();
+
+    let server = MockServer::start().await;
+    let response = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-a-1"),
+                ev_completed("resp-a-1"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-a-2"),
+                ev_completed("resp-a-2"),
+            ]),
+            sse(vec![ev_response_created("resp-b"), ev_completed("resp-b")]),
+            sse(vec![
+                ev_response_created("resp-b-next"),
+                ev_completed("resp-b-next"),
+            ]),
+        ],
+    )
+    .await;
+    let provider = ModelProviderInfo {
+        name: "OpenAI".into(),
+        base_url: Some(format!("{}/v1", server.uri())),
+        env_key: None,
+        env_key_instructions: None,
+        experimental_bearer_token: None,
+        auth: None,
+        aws: None,
+        wire_api: WireApi::Responses,
+        query_params: None,
+        http_headers: None,
+        env_http_headers: None,
+        request_max_retries: Some(0),
+        stream_max_retries: Some(0),
+        stream_idle_timeout_ms: Some(5_000),
+        websocket_connect_timeout_ms: None,
+        requires_openai_auth: true,
+        supports_websockets: false,
+        supports_standalone_web_search: false,
+    };
+    let codex_home = TempDir::new().unwrap();
+    let mut config = load_default_config_for_test(&codex_home).await;
+    config.model_provider_id = provider.name.clone();
+    config.model_provider = provider.clone();
+    let effort = config.model_reasoning_effort.clone();
+    let summary = config.model_reasoning_summary;
+    let model = codex_core::test_support::get_model_offline(config.model.as_deref());
+    config.model = Some(model.clone());
+    let config = Arc::new(config);
+    let model_info =
+        codex_core::test_support::construct_model_info_offline(model.as_str(), &config);
+    let thread_id = ThreadId::new();
+    let auth_manager =
+        AuthManager::from_auth_for_testing(external_chatgpt_auth("account-a-token", "account-a"));
+    let session_telemetry = SessionTelemetry::new(
+        thread_id,
+        model.as_str(),
+        model_info.slug.as_str(),
+        /*account_id*/ None,
+        Some("test@test.com".to_string()),
+        /*auth_mode*/ None,
+        "test_originator".to_string(),
+        /*log_user_prompts*/ false,
+        "test".to_string(),
+        SessionSource::Exec,
+    );
+    let client = ModelClient::new(
+        Some(Arc::clone(&auth_manager)),
+        AgentIdentityAuthPolicy::JwtOnly,
+        thread_id,
+        provider,
+        SessionSource::Exec,
+        "test_originator".to_string(),
+        config.model_verbosity,
+        /*enable_request_compression*/ false,
+        /*include_timing_metrics*/ false,
+        /*beta_features_header*/ None,
+        /*concurrent_reasoning_summaries_enabled*/ false,
+        /*attestation_provider*/ None,
+        config.http_client_factory(),
+    );
+    let client = codex_core::test_support::with_managed_request_history_sanitization(client);
+    let mut prompt = Prompt::default();
+    prompt.input = managed_request_history_input();
+    let original_input = serde_json::to_value(&prompt.input).expect("serialize original input");
+    let thread_id_string = thread_id.to_string();
+    let responses_metadata = test_responses_metadata(
+        TEST_INSTALLATION_ID,
+        &thread_id_string,
+        &thread_id_string,
+        Some("current-turn"),
+        TEST_WINDOW_ID.to_string(),
+        &SessionSource::Exec,
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+
+    stream_prompt_for_test(
+        &client,
+        &prompt,
+        &model_info,
+        &session_telemetry,
+        effort.clone(),
+        summary,
+        &responses_metadata,
+    )
+    .await;
+    auth_manager
+        .set_external_auth(Arc::new(StaticExternalAuth(external_chatgpt_auth(
+            "account-a-refreshed-token",
+            "account-a",
+        ))))
+        .await
+        .expect("refresh same-account test auth");
+    stream_prompt_for_test(
+        &client,
+        &prompt,
+        &model_info,
+        &session_telemetry,
+        effort.clone(),
+        summary,
+        &responses_metadata,
+    )
+    .await;
+    auth_manager
+        .set_external_auth(Arc::new(StaticExternalAuth(external_chatgpt_auth(
+            "account-b-token",
+            "account-b",
+        ))))
+        .await
+        .expect("switch test auth");
+    stream_prompt_for_test(
+        &client,
+        &prompt,
+        &model_info,
+        &session_telemetry,
+        effort.clone(),
+        summary,
+        &responses_metadata,
+    )
+    .await;
+
+    let mut next_prompt = prompt.clone();
+    next_prompt.input.push(
+        serde_json::from_value(json!({
+            "type": "reasoning",
+            "id": "rs_next-encrypted",
+            "summary": [],
+            "encrypted_content": "next-ciphertext",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "next-turn"}
+        }))
+        .expect("next-account reasoning should deserialize"),
+    );
+    let next_responses_metadata = test_responses_metadata(
+        TEST_INSTALLATION_ID,
+        &thread_id_string,
+        &thread_id_string,
+        Some("next-turn"),
+        TEST_WINDOW_ID.to_string(),
+        &SessionSource::Exec,
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    stream_prompt_for_test(
+        &client,
+        &next_prompt,
+        &model_info,
+        &session_telemetry,
+        effort,
+        summary,
+        &next_responses_metadata,
+    )
+    .await;
+
+    let requests = response.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].body_json()["input"], original_input);
+    assert_eq!(requests[1].body_json()["input"], original_input);
+    assert_eq!(
+        requests[2].body_json()["input"],
+        expected_managed_request_history()
+    );
+    let mut expected_next = expected_managed_request_history();
+    expected_next
+        .as_array_mut()
+        .expect("expected history array")
+        .push(json!({
+            "type": "reasoning",
+            "id": "rs_next-encrypted",
+            "summary": [],
+            "content": null,
+            "encrypted_content": "next-ciphertext",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "next-turn"}
+        }));
+    assert_eq!(requests[3].body_json()["input"], expected_next);
+}
+
+#[expect(clippy::unwrap_used)]
+async fn send_prompt_with_provider(
+    provider: ModelProviderInfo,
+    prompt: Prompt,
+    turn_id: Option<&str>,
+    managed_request_history_sanitization: bool,
+) {
     let codex_home = TempDir::new().unwrap();
     let mut config = load_default_config_for_test(&codex_home).await;
     config.model_provider_id = provider.name.clone();
@@ -1517,24 +1945,49 @@ async fn send_request_with_provider(provider: ModelProviderInfo) {
         /*attestation_provider*/ None,
         config.http_client_factory(),
     );
-    let responses_metadata = test_turn_responses_metadata(&client, thread_id);
-    let mut client_session = client.new_session();
-    let mut prompt = Prompt::default();
-    prompt.input.push(ResponseItem::Message {
-        id: None,
-        role: "user".to_string(),
-        content: vec![ContentItem::InputText {
-            text: "hello".to_string(),
-        }],
-        phase: None,
-        internal_chat_message_metadata_passthrough: None,
-    });
+    let client = if managed_request_history_sanitization {
+        codex_core::test_support::with_managed_request_history_sanitization(client)
+    } else {
+        client
+    };
+    let thread_id_string = thread_id.to_string();
+    let responses_metadata = test_responses_metadata(
+        TEST_INSTALLATION_ID,
+        &thread_id_string,
+        &thread_id_string,
+        turn_id,
+        TEST_WINDOW_ID.to_string(),
+        &SessionSource::Exec,
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    stream_prompt_for_test(
+        &client,
+        &prompt,
+        &model_info,
+        &session_telemetry,
+        effort,
+        summary,
+        &responses_metadata,
+    )
+    .await;
+}
 
+async fn stream_prompt_for_test(
+    client: &ModelClient,
+    prompt: &Prompt,
+    model_info: &ModelInfo,
+    session_telemetry: &SessionTelemetry,
+    effort: Option<ReasoningEffort>,
+    summary: Option<ReasoningSummary>,
+    responses_metadata: &codex_core::CodexResponsesMetadata,
+) {
+    let mut client_session = client.new_session();
     let mut stream = client_session
         .stream(
-            &prompt,
-            &model_info,
-            &session_telemetry,
+            prompt,
+            model_info,
+            session_telemetry,
             effort,
             summary.unwrap_or(ReasoningSummary::Auto),
             /*service_tier*/ None,

@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::Weak;
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -22,6 +24,7 @@ use crate::mcp_tool_call::McpToolApprovalMetadata;
 use crate::session::TurnInputQueue;
 use crate::session::turn_context::TurnContext;
 use crate::tasks::AnySessionTask;
+use crate::turn_auth::ManagedTurnAdmission;
 use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::protocol::McpInvocation;
 use codex_protocol::protocol::ReviewDecision;
@@ -30,7 +33,102 @@ use codex_protocol::protocol::TokenUsage;
 /// Metadata about the currently running turn.
 pub(crate) struct ActiveTurn {
     pub(crate) task: Option<RunningTask>,
+    pub(crate) pending_admission: Option<Arc<PendingAdmission>>,
+    /// A managed pre-start attempt ended after this turn state could have
+    /// received queued input. Preserve the state across the retry's ordinary
+    /// replacement cleanup until a new admission takes ownership.
+    pub(crate) preserve_for_managed_admission_retry: bool,
     pub(crate) turn_state: Arc<Mutex<TurnState>>,
+}
+
+/// Cancellable identity for the interval between accepting a new-turn
+/// submission and durably publishing its `TurnStarted` boundary. A managed
+/// [`RunningTask`] may already be installed during the final settings commit,
+/// but remains blocked and covered by this identity until then.
+pub(crate) struct PendingAdmission {
+    turn_id: String,
+    cancellation_token: CancellationToken,
+    cleanup_finished: CancellationToken,
+}
+
+impl PendingAdmission {
+    pub(crate) fn new(turn_id: String) -> Self {
+        Self {
+            turn_id,
+            cancellation_token: CancellationToken::new(),
+            cleanup_finished: CancellationToken::new(),
+        }
+    }
+
+    pub(crate) fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
+
+    pub(crate) fn cancellation_token(&self) -> CancellationToken {
+        self.cancellation_token.clone()
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancellation_token.cancel();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancellation_token.is_cancelled()
+    }
+
+    pub(crate) fn mark_cleanup_finished(&self) {
+        self.cleanup_finished.cancel();
+    }
+
+    pub(crate) async fn wait_cleanup_finished(&self) {
+        self.cleanup_finished.cancelled().await;
+    }
+}
+
+/// Synchronous ingress hook used by interrupt/shutdown submission and by App
+/// Server connection teardown. It deliberately stores only a weak reference;
+/// the active turn remains the source of truth for ownership and lifetime.
+#[derive(Default)]
+pub(crate) struct PendingAdmissionRegistry {
+    current: StdMutex<Option<Weak<PendingAdmission>>>,
+}
+
+impl PendingAdmissionRegistry {
+    /// Publishes `pending` only when no live admission is already registered.
+    /// A failed concurrent admission must never replace the cancellation hook
+    /// for the admission that actually owns the session's active-turn slot.
+    pub(crate) fn try_register(&self, pending: &Arc<PendingAdmission>) -> bool {
+        let mut current = self.current.lock().unwrap_or_else(|err| err.into_inner());
+        if current.as_ref().and_then(Weak::upgrade).is_some() {
+            return false;
+        }
+        *current = Some(Arc::downgrade(pending));
+        true
+    }
+
+    pub(crate) fn clear_if(&self, pending: &Arc<PendingAdmission>) {
+        let mut current = self.current.lock().unwrap_or_else(|err| err.into_inner());
+        if current
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|candidate| Arc::ptr_eq(&candidate, pending))
+        {
+            *current = None;
+        }
+    }
+
+    pub(crate) fn cancel_current(&self) -> Option<Arc<PendingAdmission>> {
+        let current = self
+            .current
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(pending) = current.as_ref() {
+            pending.cancel();
+        }
+        current
+    }
 }
 
 /// Whether mailbox deliveries should still be folded into the current turn.
@@ -58,6 +156,8 @@ impl Default for ActiveTurn {
     fn default() -> Self {
         Self {
             task: None,
+            pending_admission: None,
+            preserve_for_managed_admission_retry: false,
             turn_state: Arc::new(Mutex::new(TurnState::default())),
         }
     }
@@ -77,6 +177,11 @@ pub(crate) struct RunningTask {
     pub(crate) cancellation_token: CancellationToken,
     pub(crate) handle: AbortOnDropHandle<()>,
     pub(crate) turn_context: Arc<TurnContext>,
+    pub(crate) managed_auth: Option<ManagedTurnAdmission>,
+    /// Latest canonical Codex quota observation that predates this task's
+    /// admission. Terminal attribution may publish only a strictly newer
+    /// canonical observation, never the UI's latest custom limit bucket.
+    pub(crate) rate_limits_observation_cursor: u64,
     pub(crate) _agent_execution_guard: Option<AgentExecutionGuard>,
     // Timer recorded when the task drops to capture the full turn duration.
     pub(crate) _timer: Option<codex_otel::Timer>,
@@ -107,6 +212,17 @@ pub(crate) struct PendingRequestPermissions {
 }
 
 impl TurnState {
+    pub(crate) fn has_account_rebind_blockers(&self) -> bool {
+        !self.pending_approvals.is_empty()
+            || !self.pending_request_permissions.is_empty()
+            || !self.pending_user_input.is_empty()
+            || !self.pending_elicitations.is_empty()
+            || !self.mcp_tool_approval_metadata.is_empty()
+            || !self.pending_dynamic_tools.is_empty()
+            || self.pending_input.has_account_scoped_remote_handles()
+            || self.tool_calls > 0
+    }
+
     pub(crate) fn insert_pending_approval(
         &mut self,
         key: String,

@@ -237,6 +237,7 @@ struct ThreadSpawnRequest {
     options: StartThreadOptions,
     auth_manager: Arc<AuthManager>,
     agent_control: AgentControl,
+    live_managed_fork_owner: Option<LiveManagedForkOwner>,
     parent_thread_id: Option<ThreadId>,
     forked_from_thread_id: Option<ThreadId>,
     fork_persistence: ForkPersistence,
@@ -255,6 +256,7 @@ impl ThreadSpawnRequest {
             options,
             auth_manager,
             agent_control,
+            live_managed_fork_owner: None,
             parent_thread_id: None,
             forked_from_thread_id: None,
             fork_persistence: ForkPersistence::Copied,
@@ -262,6 +264,52 @@ impl ThreadSpawnRequest {
             inherited_exec_policy: None,
             user_shell_override: None,
         }
+    }
+}
+
+/// Account provenance copied only from a live parent's durably admitted turn.
+/// Ordinary resume/fork APIs never construct this capability.
+#[derive(Debug, PartialEq, Eq)]
+struct LiveManagedForkOwner(String);
+
+fn live_managed_fork_owner_from_active_turn(
+    active_turn: &crate::state::ActiveTurn,
+) -> Option<LiveManagedForkOwner> {
+    active_turn
+        .task
+        .as_ref()?
+        .managed_auth
+        .as_ref()?
+        .committed_account_id()
+        .map(|account_id| LiveManagedForkOwner(account_id.to_string()))
+}
+
+fn live_managed_fork_parent(
+    initial_history: &InitialHistory,
+    session_source: &SessionSource,
+    parent_thread_id: Option<ThreadId>,
+    forked_from_thread_id: Option<ThreadId>,
+) -> Option<ThreadId> {
+    match (
+        initial_history,
+        session_source,
+        parent_thread_id,
+        forked_from_thread_id,
+    ) {
+        (
+            InitialHistory::Forked(_),
+            SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                parent_thread_id: source_parent_thread_id,
+                ..
+            }),
+            Some(parent_thread_id),
+            Some(forked_from_thread_id),
+        ) if *source_parent_thread_id == parent_thread_id
+            && forked_from_thread_id == parent_thread_id =>
+        {
+            Some(parent_thread_id)
+        }
+        _ => None,
     }
 }
 
@@ -315,6 +363,7 @@ pub(crate) struct ThreadManagerState {
     models_manager: SharedModelsManager,
     environment_manager: Arc<EnvironmentManager>,
     starting_mcp_runtimes: std::sync::Mutex<Vec<std::sync::Weak<AtomicBool>>>,
+    account_runtime_sessions: std::sync::Mutex<Vec<std::sync::Weak<Session>>>,
     skills_service: Arc<HostSkillsService>,
     plugins_manager: Arc<PluginsManager>,
     mcp_manager: Arc<McpManager>,
@@ -424,6 +473,7 @@ impl ThreadManager {
                 models_manager,
                 environment_manager,
                 starting_mcp_runtimes: std::sync::Mutex::new(Vec::new()),
+                account_runtime_sessions: std::sync::Mutex::new(Vec::new()),
                 skills_service,
                 plugins_manager,
                 mcp_manager,
@@ -557,6 +607,7 @@ impl ThreadManager {
                     .models_manager(codex_home, /*config_model_catalog*/ None),
                 environment_manager,
                 starting_mcp_runtimes: std::sync::Mutex::new(Vec::new()),
+                account_runtime_sessions: std::sync::Mutex::new(Vec::new()),
                 skills_service,
                 plugins_manager,
                 mcp_manager,
@@ -618,6 +669,21 @@ impl ThreadManager {
         for thread in threads {
             thread.session.request_mcp_runtime_refresh();
         }
+    }
+
+    /// Defers account-derived plugin, hook, skill, and MCP recomposition for
+    /// every loaded thread until its next managed turn admission.
+    pub async fn invalidate_account_scoped_runtimes(&self) {
+        self.invalidate_account_scoped_runtimes_now();
+    }
+
+    /// Publishes account-runtime invalidation synchronously. Effective-plugin
+    /// callbacks invoke this while the plugin mutation epoch is still held, so
+    /// a turn cannot observe the new plugin cache before its Session generation
+    /// becomes dirty.
+    pub fn invalidate_account_scoped_runtimes_now(&self) {
+        self.invalidate_starting_mcp_runtimes();
+        invalidate_registered_account_runtime_sessions(&self.state.account_runtime_sessions);
     }
 
     fn invalidate_starting_mcp_runtimes(&self) {
@@ -1198,6 +1264,21 @@ impl ThreadManager {
     }
 }
 
+fn invalidate_registered_account_runtime_sessions(
+    registered_sessions: &std::sync::Mutex<Vec<std::sync::Weak<Session>>>,
+) {
+    let mut sessions = registered_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sessions.retain(|session| {
+        let Some(session) = session.upgrade() else {
+            return false;
+        };
+        session.mark_account_runtime_dirty();
+        true
+    });
+}
+
 impl ThreadManagerState {
     pub(crate) fn agent_graph_store(&self) -> Option<Arc<dyn AgentGraphStore>> {
         self.agent_graph_store.clone()
@@ -1570,6 +1651,15 @@ impl ThreadManagerState {
         environments: Option<Vec<TurnEnvironmentSelection>>,
         thread_extension_init: ExtensionDataInit,
     ) -> CodexResult<NewThread> {
+        let live_managed_fork_owner = match live_managed_fork_parent(
+            &initial_history,
+            &session_source,
+            parent_thread_id,
+            forked_from_thread_id,
+        ) {
+            Some(parent_thread_id) => self.live_managed_fork_owner(parent_thread_id).await?,
+            None => None,
+        };
         let client_mcp_extensions = self.client_mcp_extensions_for_child(parent_thread_id).await;
         let options = StartThreadOptions {
             initial_history,
@@ -1583,11 +1673,32 @@ impl ThreadManagerState {
         };
         let mut request =
             ThreadSpawnRequest::new(options, Arc::clone(&self.auth_manager), agent_control);
+        request.live_managed_fork_owner = live_managed_fork_owner;
         request.parent_thread_id = parent_thread_id;
         request.forked_from_thread_id = forked_from_thread_id;
         request.inherited_environments = inherited_environments;
         request.inherited_exec_policy = inherited_exec_policy;
         Box::pin(self.spawn_thread(request)).await
+    }
+
+    async fn live_managed_fork_owner(
+        &self,
+        parent_thread_id: ThreadId,
+    ) -> CodexResult<Option<LiveManagedForkOwner>> {
+        let parent = self.get_thread(parent_thread_id).await?;
+        let owner = {
+            let active_turn = parent.session.active_turn.lock().await;
+            active_turn
+                .as_ref()
+                .and_then(live_managed_fork_owner_from_active_turn)
+        };
+        if let Some(LiveManagedForkOwner(account_id)) = owner.as_ref() {
+            parent
+                .session
+                .validate_live_managed_fork_owner(account_id)
+                .await?;
+        }
+        Ok(owner)
     }
 
     async fn client_mcp_extensions_for_child(
@@ -1609,6 +1720,7 @@ impl ThreadManagerState {
             options,
             auth_manager,
             agent_control,
+            live_managed_fork_owner,
             parent_thread_id,
             forked_from_thread_id,
             fork_persistence,
@@ -1735,11 +1847,25 @@ impl ThreadManagerState {
                 codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,
         }))
         .await?;
+        if let Some(LiveManagedForkOwner(account_id)) = live_managed_fork_owner
+            && let Err(err) = session
+                .seed_live_managed_fork_remote_context_owner(account_id)
+                .await
+        {
+            if let Err(shutdown_err) = io.shutdown_and_wait().await {
+                warn!(
+                    error = %shutdown_err,
+                    "failed to shut down a managed fork after provenance rejection"
+                );
+            }
+            return Err(err);
+        }
         let new_thread = self
             .finalize_thread_spawn(session, io, tracked_session_source)
             .await?;
         if source_changed_during_startup.load(Ordering::Acquire) {
             new_thread.thread.session.request_mcp_runtime_refresh();
+            new_thread.thread.session.mark_account_runtime_dirty();
         }
         if is_resumed_thread {
             new_thread.thread.emit_thread_resume_lifecycle().await;
@@ -1768,6 +1894,10 @@ impl ThreadManagerState {
         {
             let mut threads = self.threads.write().await;
             if let std::collections::hash_map::Entry::Vacant(e) = threads.entry(thread_id) {
+                self.account_runtime_sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(Arc::downgrade(&session));
                 let thread = Arc::new(CodexThread::new(
                     session,
                     io,

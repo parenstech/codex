@@ -464,6 +464,9 @@ pub async fn run_main_with_transport_options(
     auth: AppServerWebsocketAuthSettings,
     runtime_options: AppServerRuntimeOptions,
 ) -> IoResult<()> {
+    let quota_probe = codex_core::turn_auth::quota_probe_configured();
+    let speculative_account_startup_suppressed =
+        codex_core::turn_auth::speculative_account_startup_suppressed();
     let loader_overrides = loader_overrides_with_test_user_config_file(
         loader_overrides,
         test_user_config_file_from_env(),
@@ -506,13 +509,17 @@ pub async fn run_main_with_transport_options(
             let discovered_thread_config_loader = configured_thread_config_loader(&config);
             config_manager
                 .replace_thread_config_loader(Arc::clone(&discovered_thread_config_loader));
-            let auth_manager =
-                AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ false).await;
-            config_manager.replace_cloud_config_bundle_loader(
-                auth_manager,
-                config.chatgpt_base_url.clone(),
-                config.http_client_factory(),
-            );
+            if !speculative_account_startup_suppressed {
+                let auth_manager = AuthManager::shared_from_config(
+                    &config, /*enable_codex_api_key_env*/ false,
+                )
+                .await;
+                config_manager.replace_cloud_config_bundle_loader(
+                    auth_manager,
+                    config.chatgpt_base_url.clone(),
+                    config.http_client_factory(),
+                );
+            }
         }
         Err(err) => {
             warn!(error = %err, "Failed to preload config for cloud config bundle");
@@ -574,18 +581,22 @@ pub async fn run_main_with_transport_options(
     .map(Arc::new)
     .map_err(std::io::Error::other)?;
 
-    let otel = codex_core::otel_init::build_provider(
-        &config,
-        env!("CARGO_PKG_VERSION"),
-        Some(OTEL_SERVICE_NAME),
-        default_analytics_enabled,
-    )
-    .map_err(|e| {
-        std::io::Error::new(
-            ErrorKind::InvalidData,
-            format!("error loading otel config: {e}"),
+    let otel = if quota_probe {
+        None
+    } else {
+        codex_core::otel_init::build_provider(
+            &config,
+            env!("CARGO_PKG_VERSION"),
+            Some(OTEL_SERVICE_NAME),
+            default_analytics_enabled,
         )
-    })?;
+        .map_err(|e| {
+            std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("error loading otel config: {e}"),
+            )
+        })?
+    };
     codex_core::otel_init::record_process_start(otel.as_ref(), OTEL_SERVICE_NAME);
     codex_core::otel_init::install_sqlite_telemetry(otel.as_ref(), OTEL_SERVICE_NAME);
     let unix_socket_startup_lock = match &transport {
@@ -694,7 +705,10 @@ pub async fn run_main_with_transport_options(
     } else {
         RemoteControlPolicy::Allowed
     };
-    let remote_control_startup_mode = runtime_options.remote_control_startup_mode;
+    let remote_control_startup_mode = effective_remote_control_startup_mode(
+        runtime_options.remote_control_startup_mode,
+        speculative_account_startup_suppressed,
+    );
     let remote_control_explicitly_requested =
         remote_control_startup_mode == RemoteControlStartupMode::EnabledEphemeral;
     if remote_control_explicitly_requested
@@ -873,8 +887,11 @@ pub async fn run_main_with_transport_options(
 
     let processor_handle = tokio::spawn({
         let auth_manager = Arc::clone(&auth_manager);
-        let analytics_events_client =
-            analytics_events_client_from_config(Arc::clone(&auth_manager), &config);
+        let analytics_events_client = if speculative_account_startup_suppressed {
+            codex_analytics::AnalyticsEventsClient::disabled()
+        } else {
+            analytics_events_client_from_config(Arc::clone(&auth_manager), &config)
+        };
         let outgoing_message_sender = Arc::new(OutgoingMessageSender::new(
             outgoing_tx,
             analytics_events_client.clone(),
@@ -1357,9 +1374,22 @@ fn analytics_rpc_transport(transport: &AppServerTransport) -> AppServerRpcTransp
     }
 }
 
+fn effective_remote_control_startup_mode(
+    requested: RemoteControlStartupMode,
+    speculative_account_startup_suppressed: bool,
+) -> RemoteControlStartupMode {
+    if speculative_account_startup_suppressed {
+        RemoteControlStartupMode::DisabledEphemeral
+    } else {
+        requested
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::LogFormat;
+    use super::RemoteControlStartupMode;
+    use super::effective_remote_control_startup_mode;
     #[cfg(debug_assertions)]
     use super::loader_overrides_with_test_user_config_file;
     #[cfg(debug_assertions)]
@@ -1384,6 +1414,25 @@ mod tests {
         assert_eq!(LogFormat::from_env_value(Some("")), LogFormat::Default);
         assert_eq!(LogFormat::from_env_value(Some("text")), LogFormat::Default);
         assert_eq!(LogFormat::from_env_value(Some("jsonl")), LogFormat::Default);
+    }
+
+    #[test]
+    fn suppressed_startup_disables_remote_control_backend_connection() {
+        assert_eq!(
+            effective_remote_control_startup_mode(RemoteControlStartupMode::ResolvePersisted, true,),
+            RemoteControlStartupMode::DisabledEphemeral
+        );
+        assert_eq!(
+            effective_remote_control_startup_mode(RemoteControlStartupMode::EnabledEphemeral, true,),
+            RemoteControlStartupMode::DisabledEphemeral
+        );
+        assert_eq!(
+            effective_remote_control_startup_mode(
+                RemoteControlStartupMode::ResolvePersisted,
+                false,
+            ),
+            RemoteControlStartupMode::ResolvePersisted
+        );
     }
 
     #[cfg(debug_assertions)]

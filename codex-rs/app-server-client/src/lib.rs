@@ -81,6 +81,11 @@ pub mod legacy_core {
             pub use codex_core::config::edit::*;
         }
     }
+
+    pub mod turn_auth {
+        pub use codex_core::turn_auth::managed_turn_auth_configured;
+        pub use codex_core::turn_auth::speculative_account_startup_suppressed;
+    }
 }
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);

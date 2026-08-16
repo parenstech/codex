@@ -524,7 +524,7 @@ async fn recorder_materializes_on_flush_with_pending_items() -> std::io::Result<
             SessionSource::Exec,
             /*thread_source*/ None,
             "test_originator".to_string(),
-            BaseInstructions::default(),
+            Some(BaseInstructions::default()),
             Vec::new(),
         )
         .with_session_id(session_id)
@@ -587,6 +587,10 @@ async fn recorder_materializes_on_flush_with_pending_items() -> std::io::Result<
     assert_eq!(session_meta.meta.session_id, session_id);
     assert_eq!(session_meta.meta.history_mode, ThreadHistoryMode::Paginated);
     assert_eq!(
+        session_meta.meta.base_instructions,
+        Some(BaseInstructions::default())
+    );
+    assert_eq!(
         session_meta
             .meta
             .context_window
@@ -611,6 +615,41 @@ async fn recorder_materializes_on_flush_with_pending_items() -> std::io::Result<
 }
 
 #[tokio::test]
+async fn recorder_preserves_absent_model_derived_base_instructions() -> std::io::Result<()> {
+    let home = TempDir::new().expect("temp dir");
+    let config = test_config(home.path());
+    let recorder = RolloutRecorder::new(
+        &config,
+        RolloutRecorderParams::new(
+            ThreadId::new(),
+            /*forked_from_id*/ None,
+            /*parent_thread_id*/ None,
+            SessionSource::Exec,
+            /*thread_source*/ None,
+            "test_originator".to_string(),
+            /*base_instructions*/ None,
+            Vec::new(),
+        ),
+    )
+    .await?;
+    let rollout_path = recorder.rollout_path().to_path_buf();
+    recorder.persist().await?;
+    recorder.shutdown().await?;
+
+    let first_line = std::fs::read_to_string(&rollout_path)?
+        .lines()
+        .next()
+        .expect("session metadata line")
+        .to_string();
+    let session_meta: RolloutLine = serde_json::from_str(&first_line)?;
+    let RolloutItem::SessionMeta(session_meta) = session_meta.item else {
+        panic!("expected session metadata in rollout");
+    };
+    assert_eq!(session_meta.meta.base_instructions, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn referenced_paginated_rollout_starts_at_history_cutoff_and_resumes() -> std::io::Result<()>
 {
     let home = TempDir::new().expect("temp dir");
@@ -629,7 +668,7 @@ async fn referenced_paginated_rollout_starts_at_history_cutoff_and_resumes() -> 
             SessionSource::Exec,
             /*thread_source*/ None,
             "test_originator".to_string(),
-            BaseInstructions::default(),
+            Some(BaseInstructions::default()),
             Vec::new(),
         )
         .with_history_mode(ThreadHistoryMode::Paginated)
@@ -677,7 +716,7 @@ async fn recorder_omits_ordinals_from_legacy_rollouts() -> std::io::Result<()> {
             SessionSource::Exec,
             /*thread_source*/ None,
             "test_originator".to_string(),
-            BaseInstructions::default(),
+            Some(BaseInstructions::default()),
             Vec::new(),
         ),
     )
@@ -735,7 +774,7 @@ async fn persist_reports_filesystem_error_and_retries_buffered_items() -> std::i
             SessionSource::Exec,
             /*thread_source*/ None,
             "test_originator".to_string(),
-            BaseInstructions::default(),
+            Some(BaseInstructions::default()),
             Vec::new(),
         ),
     )

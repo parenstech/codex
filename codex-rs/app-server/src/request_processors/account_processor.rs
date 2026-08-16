@@ -7,6 +7,8 @@ use chrono::DateTime;
 use codex_app_server_protocol::DesktopOnboardingEntrypoint;
 use codex_login::LoginOnboardingEntrypoint;
 use codex_model_provider::is_supported_amazon_bedrock_region;
+use codex_protocol::account::PlanType as AccountPlanType;
+use std::future::Future;
 
 mod rate_limit_resets;
 
@@ -20,6 +22,33 @@ const ACCOUNT_WORKSPACE_MESSAGES_FETCH_TIMEOUT: Duration =
 const LOGIN_ISSUER_OVERRIDE_ENV_VAR: &str = "CODEX_APP_SERVER_LOGIN_ISSUER";
 #[cfg(debug_assertions)]
 const LOGIN_OPEN_APP_URL_OVERRIDE_ENV_VAR: &str = "CODEX_APP_SERVER_DEV_OPEN_APP_URL";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct QuotaProbeCachedAccount {
+    account_id: Option<String>,
+    personal_chatgpt: bool,
+}
+
+impl QuotaProbeCachedAccount {
+    fn from_auth(auth: &CodexAuth) -> Self {
+        let personal_chatgpt = matches!(auth, CodexAuth::Chatgpt(_))
+            && matches!(
+                auth.account_plan_type(),
+                Some(
+                    AccountPlanType::Free
+                        | AccountPlanType::Go
+                        | AccountPlanType::Plus
+                        | AccountPlanType::Pro
+                        | AccountPlanType::ProLite
+                )
+            )
+            && auth.get_token().is_ok();
+        Self {
+            account_id: auth.get_account_id(),
+            personal_chatgpt,
+        }
+    }
+}
 
 enum ActiveLogin {
     Browser {
@@ -76,6 +105,7 @@ pub(crate) struct AccountRequestProcessor {
     config: Arc<Config>,
     config_manager: ConfigManager,
     active_login: Arc<Mutex<Option<ActiveLogin>>>,
+    managed_turn_auth: bool,
 }
 
 impl AccountRequestProcessor {
@@ -85,6 +115,7 @@ impl AccountRequestProcessor {
         outgoing: Arc<OutgoingMessageSender>,
         config: Arc<Config>,
         config_manager: ConfigManager,
+        managed_turn_auth: bool,
     ) -> Self {
         Self {
             auth_manager,
@@ -93,7 +124,76 @@ impl AccountRequestProcessor {
             config,
             config_manager,
             active_login: Arc::new(Mutex::new(None)),
+            managed_turn_auth,
         }
+    }
+
+    fn ensure_account_mutation_allowed(managed_turn_auth: bool) -> Result<(), JSONRPCErrorError> {
+        if managed_turn_auth {
+            Err(invalid_request(
+                "Account login and logout are disabled while managed turn authentication is active; update accounts through the configured turn-auth broker.",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn ensure_quota_probe_rate_limit_account(
+        expected_account_id: Option<&str>,
+        cached_account: Option<&QuotaProbeCachedAccount>,
+    ) -> Result<(), JSONRPCErrorError> {
+        let Some(expected_account_id) = expected_account_id else {
+            return Ok(());
+        };
+        let Some(cached_account) = cached_account else {
+            return Err(invalid_request(
+                "quota probe requires cached personal ChatGPT authentication",
+            ));
+        };
+        if !cached_account.personal_chatgpt {
+            return Err(invalid_request(
+                "quota probe requires a recognized personal ChatGPT account",
+            ));
+        }
+        let Some(cached_account_id) = cached_account.account_id.as_deref() else {
+            return Err(invalid_request(
+                "quota probe cached ChatGPT authentication has no account id",
+            ));
+        };
+        if cached_account_id != expected_account_id {
+            return Err(invalid_request(
+                "quota probe cached ChatGPT authentication does not match the expected account",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn resolve_rate_limit_auth_for_quota_probe<F, Fut>(
+        expected_account_id: Result<
+            Option<String>,
+            codex_core::turn_auth::QuotaProbeExpectedAccountIdError,
+        >,
+        cached_account: Option<QuotaProbeCachedAccount>,
+        resolve_auth: F,
+    ) -> Result<Option<CodexAuth>, JSONRPCErrorError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<CodexAuth>>,
+    {
+        let expected_account_id =
+            expected_account_id.map_err(|error| invalid_request(error.to_string()))?;
+        Self::ensure_quota_probe_rate_limit_account(
+            expected_account_id.as_deref(),
+            cached_account.as_ref(),
+        )?;
+
+        let auth = resolve_auth().await;
+        let resolved_account = auth.as_ref().map(QuotaProbeCachedAccount::from_auth);
+        Self::ensure_quota_probe_rate_limit_account(
+            expected_account_id.as_deref(),
+            resolved_account.as_ref(),
+        )?;
+        Ok(auth)
     }
 
     pub(crate) async fn login_account(
@@ -101,6 +201,7 @@ impl AccountRequestProcessor {
         request_id: ConnectionRequestId,
         params: LoginAccountParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        Self::ensure_account_mutation_allowed(self.managed_turn_auth)?;
         self.login_v2(request_id, params).await.map(|()| None)
     }
 
@@ -108,6 +209,7 @@ impl AccountRequestProcessor {
         &self,
         request_id: ConnectionRequestId,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        Self::ensure_account_mutation_allowed(self.managed_turn_auth)?;
         self.logout_v2(request_id).await.map(|()| None)
     }
 
@@ -178,8 +280,13 @@ impl AccountRequestProcessor {
         }
     }
 
-    pub(crate) fn clear_external_auth(&self) {
-        self.auth_manager.clear_external_auth();
+    pub(crate) async fn clear_external_auth(&self) {
+        if self.managed_turn_auth {
+            return;
+        }
+        if let Err(err) = self.auth_manager.clear_external_auth().await {
+            tracing::warn!("failed to clear external auth during shutdown: {err}");
+        }
         self.thread_manager
             .plugins_manager()
             .set_auth_mode(self.auth_manager.get_api_auth_mode());
@@ -970,7 +1077,7 @@ impl AccountRequestProcessor {
                 requires_openai_auth: Some(false),
             }
         } else {
-            let auth = if do_refresh {
+            let auth = if do_refresh || codex_core::turn_auth::managed_turn_auth_configured() {
                 self.auth_manager.auth_cached()
             } else {
                 self.auth_manager.auth().await
@@ -1047,7 +1154,18 @@ impl AccountRequestProcessor {
     async fn get_account_rate_limits_response(
         &self,
     ) -> Result<GetAccountRateLimitsResponse, JSONRPCErrorError> {
-        let Some(auth) = self.auth_manager.auth().await else {
+        let cached_account = self
+            .auth_manager
+            .auth_cached()
+            .as_ref()
+            .map(QuotaProbeCachedAccount::from_auth);
+        let auth = Self::resolve_rate_limit_auth_for_quota_probe(
+            codex_core::turn_auth::quota_probe_expected_account_id(),
+            cached_account,
+            || self.auth_manager.auth(),
+        )
+        .await?;
+        let Some(auth) = auth else {
             return Err(invalid_request(
                 "codex account authentication required to read rate limits",
             ));
@@ -1329,6 +1447,87 @@ mod tests {
     use codex_backend_client::TokenUsageProfileDailyBucket;
     use codex_backend_client::TokenUsageProfileStats;
     use pretty_assertions::assert_eq;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    async fn assert_quota_probe_auth_resolution_is_not_called(
+        expected_account_id: Result<
+            Option<String>,
+            codex_core::turn_auth::QuotaProbeExpectedAccountIdError,
+        >,
+        cached_account: Option<QuotaProbeCachedAccount>,
+        expected_message: &str,
+    ) {
+        let resolution_calls = Arc::new(AtomicUsize::new(0));
+        let observed_calls = Arc::clone(&resolution_calls);
+        let error = AccountRequestProcessor::resolve_rate_limit_auth_for_quota_probe(
+            expected_account_id,
+            cached_account,
+            move || async move {
+                observed_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        )
+        .await
+        .expect_err("quota identity failure must stop before auth resolution");
+
+        assert_eq!(error.code, crate::error_code::INVALID_REQUEST_ERROR_CODE);
+        assert!(error.message.contains(expected_message), "{error:?}");
+        assert_eq!(resolution_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn managed_turn_auth_rejects_account_mutation_before_dispatch() {
+        let error = AccountRequestProcessor::ensure_account_mutation_allowed(true)
+            .expect_err("managed account mutations must be broker-only");
+        assert_eq!(error.code, crate::error_code::INVALID_REQUEST_ERROR_CODE);
+        assert!(error.message.contains("turn-auth broker"));
+        assert!(AccountRequestProcessor::ensure_account_mutation_allowed(false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn quota_probe_missing_malformed_and_mismatched_identity_make_zero_auth_requests() {
+        assert_quota_probe_auth_resolution_is_not_called(
+            Err(codex_core::turn_auth::QuotaProbeExpectedAccountIdError::Missing),
+            None,
+            "missing",
+        )
+        .await;
+        assert_quota_probe_auth_resolution_is_not_called(
+            Err(codex_core::turn_auth::QuotaProbeExpectedAccountIdError::Malformed),
+            None,
+            "malformed",
+        )
+        .await;
+        assert_quota_probe_auth_resolution_is_not_called(
+            Ok(Some("account-primary".to_string())),
+            Some(QuotaProbeCachedAccount {
+                account_id: Some("account-secondary".to_string()),
+                personal_chatgpt: true,
+            }),
+            "does not match",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn non_quota_rate_limit_auth_resolution_ignores_expected_account_policy() {
+        let resolution_calls = Arc::new(AtomicUsize::new(0));
+        let observed_calls = Arc::clone(&resolution_calls);
+        let resolved = AccountRequestProcessor::resolve_rate_limit_auth_for_quota_probe(
+            Ok(None),
+            None,
+            move || async move {
+                observed_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        )
+        .await
+        .expect("ordinary rate-limit auth resolution must retain stock behavior");
+
+        assert!(resolved.is_none());
+        assert_eq!(resolution_calls.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn account_token_usage_response_maps_profile_stats_and_daily_buckets() {

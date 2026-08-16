@@ -88,6 +88,36 @@ use uuid::Uuid;
 
 pub(crate) use codex_app_server_client::legacy_core;
 
+async fn cloud_config_bundle_for_startup<F, Fut>(
+    speculative_account_startup_suppressed: bool,
+    load_from_storage: F,
+) -> CloudConfigBundleLoader
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = CloudConfigBundleLoader>,
+{
+    if speculative_account_startup_suppressed {
+        CloudConfigBundleLoader::default()
+    } else {
+        load_from_storage().await
+    }
+}
+
+async fn enforce_login_restrictions_for_startup<F, Fut>(
+    speculative_account_startup_suppressed: bool,
+    enforce: F,
+) -> std::io::Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    if speculative_account_startup_suppressed {
+        Ok(())
+    } else {
+        enforce().await
+    }
+}
+
 mod additional_dirs;
 mod app;
 mod app_backtrack;
@@ -834,8 +864,19 @@ fn app_server_target_for_launch(
     explicit_remote_endpoint: Option<RemoteAppServerEndpoint>,
     default_daemon_socket: Option<AbsolutePathBuf>,
     can_reuse_implicit_local_daemon: bool,
-) -> AppServerTarget {
-    match explicit_remote_endpoint {
+    speculative_account_startup_suppressed: bool,
+) -> std::io::Result<AppServerTarget> {
+    if speculative_account_startup_suppressed {
+        if explicit_remote_endpoint.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "managed turn authentication requires the embedded App Server; explicit remote App Server endpoints are not supported",
+            ));
+        }
+        return Ok(AppServerTarget::Embedded);
+    }
+
+    Ok(match explicit_remote_endpoint {
         Some(endpoint) => AppServerTarget::Remote { endpoint },
         None if can_reuse_implicit_local_daemon => {
             default_daemon_socket.map_or(AppServerTarget::Embedded, |socket_path| {
@@ -845,7 +886,7 @@ fn app_server_target_for_launch(
             })
         }
         None => AppServerTarget::Embedded,
-    }
+    })
 }
 
 fn loader_overrides_are_default(loader_overrides: &LoaderOverrides) -> bool {
@@ -939,12 +980,15 @@ pub async fn run_main(
         launch_loader_overrides.user_config_path = Some(user_config_path);
         launch_loader_overrides.user_config_profile = Some(profile_v2.clone());
     }
-    let reuse_implicit_local_daemon = can_reuse_implicit_local_daemon(
-        &cli_kv_overrides,
-        &launch_loader_overrides,
-        strict_config,
-        cli.bypass_hook_trust || cli.psp,
-    );
+    let speculative_account_startup_suppressed =
+        legacy_core::turn_auth::speculative_account_startup_suppressed();
+    let reuse_implicit_local_daemon = !speculative_account_startup_suppressed
+        && can_reuse_implicit_local_daemon(
+            &cli_kv_overrides,
+            &launch_loader_overrides,
+            strict_config,
+            cli.bypass_hook_trust || cli.psp,
+        );
     let default_daemon = if explicit_remote_endpoint.is_none() && reuse_implicit_local_daemon {
         maybe_probe_default_daemon_socket(&codex_home).await
     } else {
@@ -954,7 +998,8 @@ pub async fn run_main(
         explicit_remote_endpoint,
         default_daemon,
         reuse_implicit_local_daemon,
-    );
+        speculative_account_startup_suppressed,
+    )?;
     let remote_cwd_override = cli
         .cwd
         .clone()
@@ -995,10 +1040,16 @@ pub async fn run_main(
     )
     .await;
     let bootstrap_config_toml = &bootstrap_config.config_toml;
-    let cloud_config_bundle = cloud_config_bundle_loader_for_storage(
-        app_server_target
-            .auth_config_for_cloud_loader(bootstrap_auth_config(&codex_home, &bootstrap_config)?),
-        /*enable_codex_api_key_env*/ false,
+    let bootstrap_auth_config = app_server_target
+        .auth_config_for_cloud_loader(bootstrap_auth_config(&codex_home, &bootstrap_config)?);
+    let cloud_config_bundle = cloud_config_bundle_for_startup(
+        legacy_core::turn_auth::speculative_account_startup_suppressed(),
+        || {
+            cloud_config_bundle_loader_for_storage(
+                bootstrap_auth_config,
+                /*enable_codex_api_key_env*/ false,
+            )
+        },
     )
     .await;
 
@@ -1091,9 +1142,15 @@ pub async fn run_main(
     )
     .await;
 
-    let cloud_config_bundle = cloud_config_bundle_loader_for_storage(
-        app_server_target.auth_config_for_cloud_loader(config.auth_config()),
-        /*enable_codex_api_key_env*/ false,
+    let auth_config = app_server_target.auth_config_for_cloud_loader(config.auth_config());
+    let cloud_config_bundle = cloud_config_bundle_for_startup(
+        legacy_core::turn_auth::speculative_account_startup_suppressed(),
+        || {
+            cloud_config_bundle_loader_for_storage(
+                auth_config,
+                /*enable_codex_api_key_env*/ false,
+            )
+        },
     )
     .await;
     let environment_manager = Arc::new(
@@ -1162,8 +1219,14 @@ pub async fn run_main(
     }
 
     if !app_server_target.uses_remote_workspace() {
+        let auth_config = config.auth_config();
         #[allow(clippy::print_stderr)]
-        if let Err(err) = enforce_login_restrictions(&config.auth_config()).await {
+        if let Err(err) = enforce_login_restrictions_for_startup(
+            legacy_core::turn_auth::speculative_account_startup_suppressed(),
+            || enforce_login_restrictions(&auth_config),
+        )
+        .await
+        {
             eprintln!("{err}");
             std::process::exit(1);
         }
@@ -1432,9 +1495,14 @@ async fn run_ratatui_app(
         // and rebuild config. This avoids missing newly available cloud-managed policy due to login
         // status detection edge cases.
         if show_login_screen && !uses_remote_workspace {
-            cloud_config_bundle = cloud_config_bundle_loader_for_storage(
-                initial_config.auth_config(),
-                /*enable_codex_api_key_env*/ false,
+            cloud_config_bundle = cloud_config_bundle_for_startup(
+                legacy_core::turn_auth::speculative_account_startup_suppressed(),
+                || {
+                    cloud_config_bundle_loader_for_storage(
+                        initial_config.auth_config(),
+                        /*enable_codex_api_key_env*/ false,
+                    )
+                },
             )
             .await;
         }
@@ -2000,7 +2068,86 @@ mod tests {
     use codex_utils_absolute_path::test_support::PathExt;
     use pretty_assertions::assert_eq;
     use serial_test::serial;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn suppressed_startup_never_constructs_storage_cloud_config_loader() {
+        let storage_loader_calls = Arc::new(AtomicUsize::new(0));
+        let observed_calls = Arc::clone(&storage_loader_calls);
+
+        let loader = cloud_config_bundle_for_startup(
+            /*speculative_account_startup_suppressed*/ true,
+            move || async move {
+                observed_calls.fetch_add(1, Ordering::SeqCst);
+                CloudConfigBundleLoader::default()
+            },
+        )
+        .await;
+
+        assert_eq!(storage_loader_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            loader
+                .get()
+                .await
+                .expect("default loader should resolve")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_startup_constructs_storage_cloud_config_loader_once() {
+        let storage_loader_calls = Arc::new(AtomicUsize::new(0));
+        let observed_calls = Arc::clone(&storage_loader_calls);
+
+        let _loader = cloud_config_bundle_for_startup(
+            /*speculative_account_startup_suppressed*/ false,
+            move || async move {
+                observed_calls.fetch_add(1, Ordering::SeqCst);
+                CloudConfigBundleLoader::default()
+            },
+        )
+        .await;
+
+        assert_eq!(storage_loader_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn suppressed_startup_never_enforces_launch_home_login_restrictions() {
+        let restriction_calls = Arc::new(AtomicUsize::new(0));
+        let observed_calls = Arc::clone(&restriction_calls);
+
+        let result = enforce_login_restrictions_for_startup(
+            /*speculative_account_startup_suppressed*/ true,
+            move || async move {
+                observed_calls.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other("must not run"))
+            },
+        )
+        .await;
+
+        assert!(result.is_ok());
+        assert_eq!(restriction_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn ordinary_startup_enforces_launch_home_login_restrictions_once() {
+        let restriction_calls = Arc::new(AtomicUsize::new(0));
+        let observed_calls = Arc::clone(&restriction_calls);
+
+        let result = enforce_login_restrictions_for_startup(
+            /*speculative_account_startup_suppressed*/ false,
+            move || async move {
+                observed_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(result.is_ok());
+        assert_eq!(restriction_calls.load(Ordering::SeqCst), 1);
+    }
 
     async fn build_config(temp_dir: &TempDir) -> std::io::Result<Config> {
         ConfigBuilder::default()
@@ -2521,7 +2668,8 @@ mod tests {
             /*explicit_remote_endpoint*/ None,
             Some(socket_path.clone()),
             /*can_reuse_implicit_local_daemon*/ true,
-        );
+            /*speculative_account_startup_suppressed*/ false,
+        )?;
 
         assert_eq!(
             target,
@@ -2543,7 +2691,8 @@ mod tests {
             Some(explicit_endpoint.clone()),
             Some(AbsolutePathBuf::relative_to_current_dir("default.sock")?),
             /*can_reuse_implicit_local_daemon*/ false,
-        );
+            /*speculative_account_startup_suppressed*/ false,
+        )?;
 
         assert_eq!(
             target,
@@ -2564,9 +2713,54 @@ mod tests {
             /*explicit_remote_endpoint*/ None,
             Some(socket_path),
             /*can_reuse_implicit_local_daemon*/ false,
-        );
+            /*speculative_account_startup_suppressed*/ false,
+        )?;
 
         assert_eq!(target, AppServerTarget::Embedded);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_app_server_target_ignores_implicit_daemon_and_stays_embedded()
+    -> color_eyre::Result<()> {
+        let socket_path = AbsolutePathBuf::relative_to_current_dir("codex.sock")?;
+        let target = app_server_target_for_launch(
+            /*explicit_remote_endpoint*/ None,
+            Some(socket_path),
+            /*can_reuse_implicit_local_daemon*/ true,
+            /*speculative_account_startup_suppressed*/ true,
+        )?;
+
+        assert_eq!(target, AppServerTarget::Embedded);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_app_server_target_rejects_explicit_remote_endpoints() -> color_eyre::Result<()> {
+        let endpoints = [
+            RemoteAppServerEndpoint::UnixSocket {
+                socket_path: AbsolutePathBuf::relative_to_current_dir("explicit.sock")?,
+            },
+            RemoteAppServerEndpoint::WebSocket {
+                websocket_url: "ws://127.0.0.1:4500/".to_string(),
+                auth_token: None,
+            },
+        ];
+
+        for endpoint in endpoints {
+            let err = app_server_target_for_launch(
+                Some(endpoint),
+                /*default_daemon_socket*/ None,
+                /*can_reuse_implicit_local_daemon*/ false,
+                /*speculative_account_startup_suppressed*/ true,
+            )
+            .expect_err("managed launch must reject an unattested remote App Server");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(
+                err.to_string(),
+                "managed turn authentication requires the embedded App Server; explicit remote App Server endpoints are not supported"
+            );
+        }
         Ok(())
     }
 

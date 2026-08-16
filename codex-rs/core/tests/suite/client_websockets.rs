@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used)]
+use super::client::expected_managed_request_history;
+use super::client::expected_sanitized_resumed_history;
+use super::client::managed_request_history_input;
 use codex_api::WS_REQUEST_HEADER_TRACEPARENT_CLIENT_METADATA_KEY;
 use codex_api::WS_REQUEST_HEADER_TRACESTATE_CLIENT_METADATA_KEY;
 use codex_core::CodexResponsesMetadata;
@@ -10,7 +13,11 @@ use codex_core::X_RESPONSESAPI_INCLUDE_TIMING_METRICS_HEADER;
 use codex_core::test_support::with_parent_turn;
 use codex_features::Feature;
 use codex_http_client::OutboundProxyPolicy;
+use codex_login::AuthManager;
 use codex_login::CodexAuth;
+use codex_login::ExternalAuth;
+use codex_login::ExternalAuthFuture;
+use codex_login::ExternalAuthRefreshContext;
 use codex_login::auth::AgentIdentityAuthPolicy;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::WireApi;
@@ -54,13 +61,25 @@ use core_test_support::skip_if_no_network;
 use core_test_support::test_codex::test_codex;
 use core_test_support::tracing::install_test_tracing;
 use core_test_support::wait_for_event;
+use futures::SinkExt;
 use futures::StreamExt;
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tokio_tungstenite::accept_hdr_async_with_config;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::extensions::ExtensionsConfig;
+use tokio_tungstenite::tungstenite::extensions::compression::deflate::DeflateConfig;
+use tokio_tungstenite::tungstenite::handshake::server::Request;
+use tokio_tungstenite::tungstenite::handshake::server::Response;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing_test::traced_test;
 
@@ -75,6 +94,229 @@ const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
 const TEST_WINDOW_ID: &str = "test-thread:0";
 const X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY: &str =
     "x-codex-ws-stream-request-start-ms";
+const AUTH_CHANGED_DURING_MODEL_CLIENT_SESSION: &str =
+    "authentication changed during the active model client session";
+
+struct StaticExternalAuth(CodexAuth);
+
+impl ExternalAuth for StaticExternalAuth {
+    fn resolve(&self) -> ExternalAuthFuture<'_, CodexAuth> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+
+    fn refresh(&self, _context: ExternalAuthRefreshContext) -> ExternalAuthFuture<'_, CodexAuth> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+}
+
+fn external_chatgpt_auth(token_suffix: &str, account_id: &str) -> CodexAuth {
+    CodexAuth::from_external_chatgpt_tokens(
+        &format!("header.e30.{token_suffix}"),
+        account_id,
+        /*chatgpt_plan_type*/ None,
+    )
+    .expect("construct external ChatGPT test auth")
+}
+
+struct ConcurrentAuthWebSocketServer {
+    uri: String,
+    authorization_headers: Arc<Mutex<Vec<Option<String>>>>,
+    connections: Arc<Mutex<Vec<Vec<serde_json::Value>>>>,
+    first_tcp_accepted: Option<Arc<Notify>>,
+    first_handshake_release: Option<Arc<Notify>>,
+    cancellation: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ConcurrentAuthWebSocketServer {
+    fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    fn authorization_headers(&self) -> Vec<Option<String>> {
+        self.authorization_headers.lock().unwrap().clone()
+    }
+
+    fn connections(&self) -> Vec<Vec<serde_json::Value>> {
+        self.connections.lock().unwrap().clone()
+    }
+
+    async fn wait_for_first_tcp_accept(&self) {
+        self.first_tcp_accepted
+            .as_ref()
+            .expect("first handshake is not paused")
+            .notified()
+            .await;
+    }
+
+    fn release_first_handshake(&self) {
+        self.first_handshake_release
+            .as_ref()
+            .expect("first handshake is not paused")
+            .notify_one();
+    }
+
+    async fn shutdown(self) {
+        self.cancellation.cancel();
+        let mut task = self.task;
+        if tokio::time::timeout(Duration::from_secs(5), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+async fn start_concurrent_auth_websocket_server() -> ConcurrentAuthWebSocketServer {
+    start_concurrent_auth_websocket_server_with_options(/*pause_first_handshake*/ false).await
+}
+
+async fn start_paused_first_handshake_auth_websocket_server() -> ConcurrentAuthWebSocketServer {
+    start_concurrent_auth_websocket_server_with_options(/*pause_first_handshake*/ true).await
+}
+
+async fn start_concurrent_auth_websocket_server_with_options(
+    pause_first_handshake: bool,
+) -> ConcurrentAuthWebSocketServer {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind concurrent auth websocket server");
+    let uri = format!("ws://{}", listener.local_addr().expect("server address"));
+    let authorization_headers = Arc::new(Mutex::new(vec![None, None]));
+    let connections = Arc::new(Mutex::new(vec![Vec::new(), Vec::new()]));
+    let first_tcp_accepted = pause_first_handshake.then(|| Arc::new(Notify::new()));
+    let first_handshake_release = pause_first_handshake.then(|| Arc::new(Notify::new()));
+    let cancellation = CancellationToken::new();
+    let task_authorization_headers = Arc::clone(&authorization_headers);
+    let task_connections = Arc::clone(&connections);
+    let task_first_tcp_accepted = first_tcp_accepted.clone();
+    let task_first_handshake_release = first_handshake_release.clone();
+    let task_cancellation = cancellation.clone();
+    let task = tokio::spawn(async move {
+        let mut handlers = Vec::new();
+        for connection_index in 0..2 {
+            let accepted = tokio::select! {
+                _ = task_cancellation.cancelled() => break,
+                accepted = listener.accept() => accepted,
+            };
+            let Ok((stream, _)) = accepted else {
+                break;
+            };
+            if connection_index == 0
+                && let (Some(accepted), Some(release)) = (
+                    task_first_tcp_accepted.as_ref(),
+                    task_first_handshake_release.as_ref(),
+                )
+            {
+                accepted.notify_one();
+                tokio::select! {
+                    _ = task_cancellation.cancelled() => break,
+                    _ = release.notified() => {}
+                }
+            }
+            let handler_authorization_headers = Arc::clone(&task_authorization_headers);
+            let handler_connections = Arc::clone(&task_connections);
+            let handler_cancellation = task_cancellation.clone();
+            handlers.push(tokio::spawn(async move {
+                let websocket = accept_hdr_async_with_config(
+                    stream,
+                    move |request: &Request, response: Response| {
+                        let authorization = request
+                            .headers()
+                            .get("authorization")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_string);
+                        handler_authorization_headers.lock().unwrap()[connection_index] =
+                            authorization;
+                        Ok(response)
+                    },
+                    Some(auth_websocket_accept_config()),
+                )
+                .await;
+                let mut websocket = match websocket {
+                    Ok(websocket) => websocket,
+                    Err(err) => {
+                        eprintln!(
+                            "concurrent auth websocket handshake {connection_index} failed: {err}"
+                        );
+                        return;
+                    }
+                };
+                loop {
+                    let message = tokio::select! {
+                        _ = handler_cancellation.cancelled() => break,
+                        message = websocket.next() => message,
+                    };
+                    let Some(Ok(Message::Text(text))) = message else {
+                        break;
+                    };
+                    let Ok(request) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    let request_index = {
+                        let mut recorded = handler_connections.lock().unwrap();
+                        let requests = &mut recorded[connection_index];
+                        requests.push(request);
+                        requests.len() - 1
+                    };
+                    let response_id = match (connection_index, request_index) {
+                        (0, 0) => "resp-a",
+                        (0, _) => "resp-unexpected-a",
+                        _ => "resp-b",
+                    };
+                    let mut events = vec![ev_response_created(response_id)];
+                    if connection_index == 0 && request_index == 0 {
+                        events.push(json!({
+                            "type": "response.metadata",
+                            "sequence_number": 1,
+                            "response_id": response_id,
+                            "headers": {"x-codex-turn-state": "turn-state-a"}
+                        }));
+                    }
+                    events.push(ev_completed(response_id));
+                    for event in events {
+                        if websocket
+                            .send(Message::Text(event.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    if connection_index == 1 {
+                        let _ = websocket.close(None).await;
+                        return;
+                    }
+                }
+            }));
+        }
+        task_cancellation.cancelled().await;
+        for handler in handlers {
+            let _ = handler.await;
+        }
+    });
+
+    ConcurrentAuthWebSocketServer {
+        uri,
+        authorization_headers,
+        connections,
+        first_tcp_accepted,
+        first_handshake_release,
+        cancellation,
+        task,
+    }
+}
+
+fn auth_websocket_accept_config() -> WebSocketConfig {
+    let mut extensions = ExtensionsConfig::default();
+    extensions.permessage_deflate = Some(DeflateConfig::default());
+
+    let mut config = WebSocketConfig::default();
+    config.extensions = extensions;
+    config
+}
 
 fn assert_request_trace_matches(body: &serde_json::Value, expected_trace: &W3cTraceContext) {
     let client_metadata = body["client_metadata"]
@@ -258,6 +500,126 @@ async fn responses_websocket_omits_unprefixed_item_ids_without_mutating_prompt()
         serde_json::to_value(&prompt.input).expect("prompt input should serialize")[1]["id"]
             .as_str(),
         Some("018f9e15-7a6a-7000-8000-000000000001")
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_request_history_websocket_only_sanitizes_after_account_change() {
+    skip_if_no_network!();
+
+    let server = start_websocket_server(vec![
+        vec![vec![ev_response_created("resp-a"), ev_completed("resp-a")]],
+        vec![vec![ev_response_created("resp-b"), ev_completed("resp-b")]],
+    ])
+    .await;
+    let auth_manager =
+        AuthManager::from_auth_for_testing(external_chatgpt_auth("account-a-token", "account-a"));
+    let mut provider = websocket_provider(&server);
+    provider.name = "OpenAI".into();
+    provider.requires_openai_auth = true;
+    let mut harness = websocket_harness_with_provider_and_auth_options(
+        provider,
+        /*runtime_metrics_enabled*/ false,
+        /*concurrent_reasoning_summaries_enabled*/ false,
+        /*enabled_features*/ &[],
+        Some(Arc::clone(&auth_manager)),
+    )
+    .await;
+    harness.client =
+        codex_core::test_support::with_managed_request_history_sanitization(harness.client);
+    let prompt = prompt_with_input(managed_request_history_input());
+    let original_input = serde_json::to_value(&prompt.input).expect("serialize original input");
+    let responses_metadata = turn_metadata(&harness, Some("current-turn"));
+    let mut client_session = harness.client.new_session();
+
+    stream_until_complete_with_metadata(
+        &mut client_session,
+        &harness,
+        &prompt,
+        /*service_tier*/ None,
+        &responses_metadata,
+    )
+    .await;
+    auth_manager
+        .set_external_auth(Arc::new(StaticExternalAuth(external_chatgpt_auth(
+            "account-b-token",
+            "account-b",
+        ))))
+        .await
+        .expect("switch test auth");
+    let mut client_session = harness.client.new_session();
+    stream_until_complete_with_metadata(
+        &mut client_session,
+        &harness,
+        &prompt,
+        /*service_tier*/ None,
+        &responses_metadata,
+    )
+    .await;
+
+    let connections = server.connections();
+    assert_eq!(connections.len(), 2);
+    assert_eq!(connections[0][0].body_json()["input"], original_input);
+    assert_eq!(
+        connections[1][0].body_json()["input"],
+        expected_managed_request_history()
+    );
+    assert_eq!(
+        serde_json::to_value(&prompt.input).expect("serialize prompt after request"),
+        original_input
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_request_history_websocket_sanitizes_resumed_history_for_selected_account() {
+    skip_if_no_network!();
+
+    let server = start_websocket_server(vec![vec![vec![
+        ev_response_created("resp-b"),
+        ev_completed("resp-b"),
+    ]]])
+    .await;
+    let auth_manager =
+        AuthManager::from_auth_for_testing(external_chatgpt_auth("account-b-token", "account-b"));
+    let mut provider = websocket_provider(&server);
+    provider.name = "OpenAI".into();
+    provider.requires_openai_auth = true;
+    let mut harness = websocket_harness_with_provider_and_auth_options(
+        provider,
+        /*runtime_metrics_enabled*/ false,
+        /*concurrent_reasoning_summaries_enabled*/ false,
+        /*enabled_features*/ &[],
+        Some(auth_manager),
+    )
+    .await;
+    harness.client =
+        codex_core::test_support::with_managed_request_history_sanitization(harness.client);
+    codex_core::test_support::mark_cross_account_request_history(&harness.client, "account-b");
+    let prompt = prompt_with_input(managed_request_history_input());
+    let original_input = serde_json::to_value(&prompt.input).expect("serialize original input");
+    let responses_metadata = turn_metadata(&harness, Some("fresh-turn"));
+    let mut client_session = harness.client.new_session();
+
+    stream_until_complete_with_metadata(
+        &mut client_session,
+        &harness,
+        &prompt,
+        /*service_tier*/ None,
+        &responses_metadata,
+    )
+    .await;
+
+    assert_eq!(
+        server.single_connection()[0].body_json()["input"],
+        expected_sanitized_resumed_history()
+    );
+    assert_eq!(
+        serde_json::to_value(&prompt.input).expect("serialize prompt after request"),
+        original_input
     );
 
     server.shutdown().await;
@@ -718,6 +1080,369 @@ async fn responses_websocket_reuses_connection_after_session_drop() {
 
     assert_eq!(server.handshakes().len(), 1);
     assert_eq!(server.single_connection().len(), 2);
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_websocket_unchanged_auth_revision_reuses_cached_connection() {
+    skip_if_no_network!();
+
+    let server = start_websocket_server(vec![vec![
+        vec![ev_response_created("resp-a-1"), ev_completed("resp-a-1")],
+        vec![ev_response_created("resp-a-2"), ev_completed("resp-a-2")],
+    ]])
+    .await;
+    let auth_manager =
+        AuthManager::from_auth_for_testing(external_chatgpt_auth("account-a-token", "account-a"));
+    let harness = websocket_harness_with_auth(&server, Arc::clone(&auth_manager)).await;
+
+    {
+        let mut session = harness.client.new_session();
+        stream_until_complete(
+            &mut session,
+            &harness,
+            &prompt_with_input(vec![message_item("first")]),
+        )
+        .await;
+    }
+    let mut session = harness.client.new_session();
+    stream_until_complete(
+        &mut session,
+        &harness,
+        &prompt_with_input(vec![message_item("second")]),
+    )
+    .await;
+
+    assert_eq!(server.handshakes().len(), 1);
+    assert_eq!(server.single_connection().len(), 2);
+    assert_eq!(
+        server.single_handshake().header("authorization"),
+        Some("Bearer header.e30.account-a-token".to_string())
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_websocket_auth_switch_between_sessions_uses_new_handshake_without_old_state() {
+    skip_if_no_network!();
+
+    let server = start_concurrent_auth_websocket_server().await;
+    let auth_manager =
+        AuthManager::from_auth_for_testing(external_chatgpt_auth("account-a-token", "account-a"));
+    let harness = websocket_harness_with_auth_uri(server.uri(), Arc::clone(&auth_manager)).await;
+
+    {
+        let mut session = harness.client.new_session();
+        stream_until_complete(
+            &mut session,
+            &harness,
+            &prompt_with_input(vec![message_item("first")]),
+        )
+        .await;
+    }
+
+    auth_manager
+        .set_external_auth(Arc::new(StaticExternalAuth(external_chatgpt_auth(
+            "account-b-token",
+            "account-b",
+        ))))
+        .await
+        .expect("switch test auth");
+
+    let second_prompt = prompt_with_input(vec![message_item("first"), message_item("second")]);
+    let mut session = harness.client.new_session();
+    stream_until_complete(&mut session, &harness, &second_prompt).await;
+
+    assert_eq!(
+        server.authorization_headers(),
+        vec![
+            Some("Bearer header.e30.account-a-token".to_string()),
+            Some("Bearer header.e30.account-b-token".to_string()),
+        ]
+    );
+    let connections = server.connections();
+    assert_eq!(connections.len(), 2);
+    assert_eq!(connections[0].len(), 1);
+    assert_eq!(connections[1].len(), 1);
+    let second_request = &connections[1][0];
+    assert_eq!(second_request.get("previous_response_id"), None);
+    assert_eq!(
+        second_request["input"],
+        serde_json::to_value(&second_prompt.input).expect("serialize second prompt")
+    );
+    assert_eq!(
+        second_request["client_metadata"].get("x-codex-turn-state"),
+        None
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_websocket_same_account_token_refresh_reconnects_within_session() {
+    skip_if_no_network!();
+
+    let server = start_concurrent_auth_websocket_server().await;
+    let auth_manager = AuthManager::from_auth_for_testing(external_chatgpt_auth(
+        "account-token-v1",
+        "shared-account",
+    ));
+    let harness = websocket_harness_with_auth_uri(server.uri(), Arc::clone(&auth_manager)).await;
+    let mut session = harness.client.new_session();
+    stream_until_complete(
+        &mut session,
+        &harness,
+        &prompt_with_input(vec![message_item("first")]),
+    )
+    .await;
+
+    auth_manager
+        .set_external_auth(Arc::new(StaticExternalAuth(external_chatgpt_auth(
+            "account-token-v2",
+            "shared-account",
+        ))))
+        .await
+        .expect("refresh test auth");
+
+    let second_prompt = prompt_with_input(vec![message_item("first"), message_item("second")]);
+    stream_until_complete(&mut session, &harness, &second_prompt).await;
+
+    assert_eq!(
+        server.authorization_headers(),
+        vec![
+            Some("Bearer header.e30.account-token-v1".to_string()),
+            Some("Bearer header.e30.account-token-v2".to_string()),
+        ]
+    );
+    let connections = server.connections();
+    assert_eq!(connections[0].len(), 1);
+    assert_eq!(connections[1].len(), 1);
+    let second_request = &connections[1][0];
+    assert_eq!(second_request.get("previous_response_id"), None);
+    assert_eq!(
+        second_request["input"],
+        serde_json::to_value(&second_prompt.input).expect("serialize second prompt")
+    );
+    assert_eq!(
+        second_request["client_metadata"]["x-codex-turn-state"].as_str(),
+        Some("turn-state-a")
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_websocket_same_account_token_refresh_during_handshake_retries_request() {
+    skip_if_no_network!();
+
+    let server = start_paused_first_handshake_auth_websocket_server().await;
+    let auth_manager = AuthManager::from_auth_for_testing(external_chatgpt_auth(
+        "account-token-v1",
+        "shared-account",
+    ));
+    let harness = websocket_harness_with_auth_uri(server.uri(), Arc::clone(&auth_manager)).await;
+    let mut session = harness.client.new_session();
+    let prompt = prompt_with_input(vec![message_item("first")]);
+
+    let ((), refresh_result) = tokio::join!(
+        async { stream_until_complete(&mut session, &harness, &prompt).await },
+        async {
+            server.wait_for_first_tcp_accept().await;
+            let result = auth_manager
+                .set_external_auth(Arc::new(StaticExternalAuth(external_chatgpt_auth(
+                    "account-token-v2",
+                    "shared-account",
+                ))))
+                .await;
+            server.release_first_handshake();
+            result
+        }
+    );
+    refresh_result.expect("refresh test auth");
+
+    assert_eq!(
+        server.authorization_headers(),
+        vec![
+            Some("Bearer header.e30.account-token-v1".to_string()),
+            Some("Bearer header.e30.account-token-v2".to_string()),
+        ]
+    );
+    let connections = server.connections();
+    assert!(connections[0].is_empty());
+    assert_eq!(connections[1].len(), 1);
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_websocket_auth_switch_within_session_fails_before_another_request() {
+    skip_if_no_network!();
+
+    let server = start_websocket_server(vec![vec![vec![
+        ev_response_created("resp-a"),
+        ev_completed("resp-a"),
+    ]]])
+    .await;
+    let auth_manager =
+        AuthManager::from_auth_for_testing(external_chatgpt_auth("account-a-token", "account-a"));
+    let harness = websocket_harness_with_auth(&server, Arc::clone(&auth_manager)).await;
+    let mut session = harness.client.new_session();
+    stream_until_complete(
+        &mut session,
+        &harness,
+        &prompt_with_input(vec![message_item("first")]),
+    )
+    .await;
+
+    auth_manager
+        .set_external_auth(Arc::new(StaticExternalAuth(external_chatgpt_auth(
+            "account-b-token",
+            "account-b",
+        ))))
+        .await
+        .expect("switch test auth");
+
+    let error = match session
+        .stream(
+            &prompt_with_input(vec![message_item("second")]),
+            &harness.model_info,
+            &harness.session_telemetry,
+            harness.effort.clone(),
+            harness.summary,
+            /*service_tier*/ None,
+            &turn_metadata(&harness, /*turn_id*/ None),
+            &InferenceTraceContext::disabled(),
+        )
+        .await
+    {
+        Ok(_) => panic!("an active turn must not cross an auth identity revision"),
+        Err(error) => error,
+    };
+
+    assert!(
+        error
+            .to_string()
+            .contains(AUTH_CHANGED_DURING_MODEL_CLIENT_SESSION),
+        "unexpected error: {error}"
+    );
+    assert_eq!(server.handshakes().len(), 1);
+    assert_eq!(server.single_connection().len(), 1);
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_websocket_preconnect_auth_switch_discards_old_socket_without_binding_turn() {
+    skip_if_no_network!();
+
+    let server = start_paused_first_handshake_auth_websocket_server().await;
+    let auth_manager =
+        AuthManager::from_auth_for_testing(external_chatgpt_auth("account-a-token", "account-a"));
+    let harness = websocket_harness_with_auth_uri(server.uri(), Arc::clone(&auth_manager)).await;
+    let mut session = harness.client.new_session();
+    let metadata = websocket_connection_metadata(&harness);
+
+    let (preconnect_result, switch_result) = tokio::join!(
+        session.preconnect_websocket(&harness.session_telemetry, &metadata),
+        async {
+            server.wait_for_first_tcp_accept().await;
+            let result = auth_manager
+                .set_external_auth(Arc::new(StaticExternalAuth(external_chatgpt_auth(
+                    "account-b-token",
+                    "account-b",
+                ))))
+                .await;
+            server.release_first_handshake();
+            result
+        }
+    );
+    switch_result.expect("switch test auth");
+    let preconnect_error = preconnect_result.expect_err("stale preconnect must be discarded");
+    assert!(
+        preconnect_error
+            .to_string()
+            .contains(AUTH_CHANGED_DURING_MODEL_CLIENT_SESSION),
+        "unexpected error: {preconnect_error}"
+    );
+
+    stream_until_complete(
+        &mut session,
+        &harness,
+        &prompt_with_input(vec![message_item("after switch")]),
+    )
+    .await;
+
+    assert_eq!(
+        server.authorization_headers(),
+        vec![
+            Some("Bearer header.e30.account-a-token".to_string()),
+            Some("Bearer header.e30.account-b-token".to_string()),
+        ]
+    );
+    let connections = server.connections();
+    assert_eq!(connections.len(), 2);
+    assert!(connections[0].is_empty());
+    assert_eq!(connections[1].len(), 1);
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_websocket_request_prewarm_auth_switch_discards_old_turn_state() {
+    skip_if_no_network!();
+
+    let server = start_concurrent_auth_websocket_server().await;
+    let auth_manager =
+        AuthManager::from_auth_for_testing(external_chatgpt_auth("account-a-token", "account-a"));
+    let harness = websocket_harness_with_auth_uri(server.uri(), Arc::clone(&auth_manager)).await;
+    let mut session = harness.client.new_session();
+    let prompt = prompt_with_input(vec![message_item("after switch")]);
+    session
+        .prewarm_websocket(
+            &prompt,
+            &harness.model_info,
+            &harness.session_telemetry,
+            harness.effort.clone(),
+            harness.summary,
+            /*service_tier*/ None,
+            &prewarm_metadata(&harness, /*turn_id*/ None),
+        )
+        .await
+        .expect("websocket request prewarm failed");
+
+    auth_manager
+        .set_external_auth(Arc::new(StaticExternalAuth(external_chatgpt_auth(
+            "account-b-token",
+            "account-b",
+        ))))
+        .await
+        .expect("switch test auth");
+
+    stream_until_complete(&mut session, &harness, &prompt).await;
+
+    assert_eq!(
+        server.authorization_headers(),
+        vec![
+            Some("Bearer header.e30.account-a-token".to_string()),
+            Some("Bearer header.e30.account-b-token".to_string()),
+        ]
+    );
+    let connections = server.connections();
+    assert_eq!(connections[0].len(), 1);
+    assert_eq!(connections[1].len(), 1);
+    assert_eq!(connections[0][0]["generate"].as_bool(), Some(false));
+    let real_request = &connections[1][0];
+    assert_eq!(real_request.get("previous_response_id"), None);
+    assert_eq!(
+        real_request["input"],
+        serde_json::to_value(&prompt.input).expect("serialize prompt")
+    );
+    assert_eq!(
+        real_request["client_metadata"].get("x-codex-turn-state"),
+        None
+    );
 
     server.shutdown().await;
 }
@@ -2274,9 +2999,16 @@ fn websocket_provider_with_connect_timeout(
     server: &WebSocketTestServer,
     websocket_connect_timeout_ms: Option<u64>,
 ) -> ModelProviderInfo {
+    websocket_provider_with_uri(server.uri(), websocket_connect_timeout_ms)
+}
+
+fn websocket_provider_with_uri(
+    server_uri: &str,
+    websocket_connect_timeout_ms: Option<u64>,
+) -> ModelProviderInfo {
     ModelProviderInfo {
         name: "mock-ws".into(),
-        base_url: Some(format!("{}/v1", server.uri())),
+        base_url: Some(format!("{server_uri}/v1")),
         env_key: None,
         env_key_instructions: None,
         experimental_bearer_token: None,
@@ -2333,6 +3065,47 @@ async fn websocket_harness_with_provider_options(
     concurrent_reasoning_summaries_enabled: bool,
     enabled_features: &[Feature],
 ) -> WebsocketTestHarness {
+    websocket_harness_with_provider_and_auth_options(
+        provider,
+        runtime_metrics_enabled,
+        concurrent_reasoning_summaries_enabled,
+        enabled_features,
+        /*auth_manager*/ None,
+    )
+    .await
+}
+
+async fn websocket_harness_with_auth(
+    server: &WebSocketTestServer,
+    auth_manager: Arc<AuthManager>,
+) -> WebsocketTestHarness {
+    websocket_harness_with_auth_uri(server.uri(), auth_manager).await
+}
+
+async fn websocket_harness_with_auth_uri(
+    server_uri: &str,
+    auth_manager: Arc<AuthManager>,
+) -> WebsocketTestHarness {
+    let mut provider =
+        websocket_provider_with_uri(server_uri, /*websocket_connect_timeout_ms*/ None);
+    provider.requires_openai_auth = true;
+    websocket_harness_with_provider_and_auth_options(
+        provider,
+        /*runtime_metrics_enabled*/ false,
+        /*concurrent_reasoning_summaries_enabled*/ false,
+        /*enabled_features*/ &[],
+        Some(auth_manager),
+    )
+    .await
+}
+
+async fn websocket_harness_with_provider_and_auth_options(
+    provider: ModelProviderInfo,
+    runtime_metrics_enabled: bool,
+    concurrent_reasoning_summaries_enabled: bool,
+    enabled_features: &[Feature],
+    auth_manager: Option<Arc<AuthManager>>,
+) -> WebsocketTestHarness {
     let codex_home = TempDir::new().unwrap();
     let mut config = load_default_config_for_test(&codex_home).await;
     config.model = Some(MODEL.to_string());
@@ -2361,7 +3134,7 @@ async fn websocket_harness_with_provider_options(
     let model_info = codex_core::test_support::construct_model_info_offline(MODEL, &config);
     let thread_id = ThreadId::new();
     let session_id = SessionId::new();
-    let auth_manager =
+    let telemetry_auth_manager =
         codex_core::test_support::auth_manager_from_auth(CodexAuth::from_api_key("Test API Key"));
     let exporter = InMemoryMetricExporter::default();
     let metrics = MetricsClient::new(
@@ -2375,7 +3148,9 @@ async fn websocket_harness_with_provider_options(
         model_info.slug.as_str(),
         /*account_id*/ None,
         Some("test@test.com".to_string()),
-        auth_manager.auth_mode().map(TelemetryAuthMode::from),
+        telemetry_auth_manager
+            .auth_mode()
+            .map(TelemetryAuthMode::from),
         "test_originator".to_string(),
         /*log_user_prompts*/ false,
         "test".to_string(),
@@ -2385,7 +3160,7 @@ async fn websocket_harness_with_provider_options(
     let effort = None;
     let summary = ReasoningSummary::Auto;
     let client = ModelClient::new(
-        /*auth_manager*/ None,
+        auth_manager,
         AgentIdentityAuthPolicy::JwtOnly,
         thread_id,
         provider.clone(),

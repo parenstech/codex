@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::config::Config;
+use codex_config::McpServerAuth;
 use codex_config::McpServerConfig;
 use codex_connectors::ConnectorRuntimeManager;
 use codex_connectors::ConnectorSnapshot;
@@ -35,6 +36,30 @@ const LEGACY_CODEX_APPS_REGISTRATION_ID: &str = "legacy_codex_apps";
 pub(crate) struct McpRuntimeProjection {
     pub(crate) config: McpConfig,
     pub(crate) plugins_available: bool,
+}
+
+impl McpRuntimeProjection {
+    /// Removes servers that require the current ChatGPT identity while keeping
+    /// local and independently OAuth-authenticated MCP available. Managed
+    /// startup has not reserved a ChatGPT account yet.
+    pub(crate) fn without_account_authenticated_servers(mut self) -> Self {
+        let servers =
+            account_neutral_mcp_servers(self.config.mcp_server_catalog.configured_servers());
+        self.config.mcp_server_catalog = self
+            .config
+            .mcp_server_catalog
+            .with_materialized_servers(servers);
+        self
+    }
+}
+
+fn account_neutral_mcp_servers(
+    servers: HashMap<String, McpServerConfig>,
+) -> HashMap<String, McpServerConfig> {
+    servers
+        .into_iter()
+        .filter(|(_name, server)| server.auth != McpServerAuth::ChatGpt)
+        .collect()
 }
 
 pub(crate) struct McpThreadIdentity<'a> {
@@ -288,5 +313,53 @@ impl McpManager {
     ) -> HashMap<String, EffectiveMcpServer> {
         let mcp_config = self.runtime_config(config).await;
         effective_mcp_servers(&mcp_config, auth)
+    }
+}
+
+#[cfg(test)]
+mod managed_startup_tests {
+    use super::*;
+    use codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID;
+    use codex_config::McpServerTransportConfig;
+
+    fn server(auth: McpServerAuth) -> McpServerConfig {
+        McpServerConfig {
+            transport: McpServerTransportConfig::Stdio {
+                command: "local-mcp".to_string(),
+                args: Vec::new(),
+                env: None,
+                env_vars: Vec::new(),
+                cwd: None,
+            },
+            auth,
+            environment_id: DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
+            enabled: true,
+            required: false,
+            supports_parallel_tool_calls: false,
+            omit_tools_from: None,
+            disabled_reason: None,
+            startup_timeout_sec: None,
+            tool_timeout_sec: None,
+            default_tools_approval_mode: None,
+            enabled_tools: None,
+            disabled_tools: None,
+            scopes: None,
+            oauth: None,
+            oauth_resource: None,
+            tools: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn managed_startup_keeps_local_mcp_but_removes_chatgpt_authenticated_mcp() {
+        let servers = HashMap::from([
+            ("local".to_string(), server(McpServerAuth::OAuth)),
+            ("account".to_string(), server(McpServerAuth::ChatGpt)),
+        ]);
+
+        let neutral = account_neutral_mcp_servers(servers);
+
+        assert!(neutral.contains_key("local"));
+        assert!(!neutral.contains_key("account"));
     }
 }

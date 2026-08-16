@@ -18,6 +18,9 @@ impl Session {
     ) {
         let session = Arc::downgrade(self);
         let shutdown = self.mcp_prewarm_shutdown.clone();
+        let managed_turn_auth = crate::turn_auth::managed_turn_auth_configured();
+        let speculative_account_startup_suppressed =
+            crate::turn_auth::speculative_account_startup_suppressed();
         let worker = self.services.runtime_handle.spawn(async move {
             loop {
                 let auth_changed = tokio::select! {
@@ -39,6 +42,14 @@ impl Session {
                 let Some(session) = session.upgrade() else {
                     break;
                 };
+                if speculative_account_startup_suppressed {
+                    if managed_turn_auth && auth_changed {
+                        session.mark_account_runtime_dirty();
+                    }
+                    // Managed sessions refresh from foreground turn admission;
+                    // quota probes never publish speculative MCP state.
+                    continue;
+                }
                 if auth_changed {
                     session.mark_mcp_runtime_dirty();
                 }

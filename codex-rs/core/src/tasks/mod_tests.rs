@@ -17,6 +17,10 @@ use opentelemetry_sdk::metrics::data::MetricData;
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::state::PendingAdmission;
+use crate::state::PendingAdmissionRegistry;
 
 fn test_session_telemetry() -> SessionTelemetry {
     let exporter = InMemoryMetricExporter::default();
@@ -221,4 +225,22 @@ fn emit_compact_metric_records_auto_local() {
             ("type".to_string(), "local".to_string()),
         ])
     );
+}
+
+#[test]
+fn rejected_pending_admission_does_not_make_the_incumbent_uncancellable() {
+    let registry = PendingAdmissionRegistry::default();
+    let incumbent = Arc::new(PendingAdmission::new("incumbent-turn".to_string()));
+    let rejected_contender = Arc::new(PendingAdmission::new("contender-turn".to_string()));
+
+    assert!(registry.try_register(&incumbent));
+    assert!(!registry.try_register(&rejected_contender));
+    registry.clear_if(&rejected_contender);
+
+    let cancelled = registry
+        .cancel_current()
+        .expect("the incumbent admission must remain registered");
+    assert!(Arc::ptr_eq(&cancelled, &incumbent));
+    assert!(incumbent.is_cancelled());
+    assert!(!rejected_contender.is_cancelled());
 }

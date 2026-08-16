@@ -128,32 +128,42 @@ impl ToolSuggestMetadataCache {
             plugin_id: plugin.id.clone(),
             source: plugin.source.clone(),
         };
-        loop {
-            if let Some(entry) = self.cached_entry(&artifact) {
-                return entry.map_err(MarketplaceError::InvalidPlugin);
-            }
-
-            let _load_permit = self.load_semaphore.acquire().await.map_err(|_| {
-                MarketplaceError::InvalidPlugin(
-                    "tool-suggest metadata cache loader closed".to_string(),
-                )
-            })?;
-            if let Some(entry) = self.cached_entry(&artifact) {
-                return entry.map_err(MarketplaceError::InvalidPlugin);
-            }
-
-            let generation = self.generation();
-            let entry = load_plugin_metadata(
-                marketplace_name,
-                plugin,
-                restriction_product,
-                Arc::clone(&root_scan_slots),
-            )
-            .await;
-            if self.cache_entry_if_current(generation, artifact.clone(), entry.clone()) {
-                return entry.map_err(MarketplaceError::InvalidPlugin);
-            }
+        if let Some(entry) = self.cached_entry(&artifact) {
+            return entry.map_err(MarketplaceError::InvalidPlugin);
         }
+
+        let _load_permit = self.load_semaphore.acquire().await.map_err(|_| {
+            MarketplaceError::InvalidPlugin("tool-suggest metadata cache loader closed".to_string())
+        })?;
+        if let Some(entry) = self.cached_entry(&artifact) {
+            return entry.map_err(MarketplaceError::InvalidPlugin);
+        }
+
+        let generation = self.generation();
+        let entry = load_plugin_metadata(
+            marketplace_name,
+            plugin,
+            restriction_product,
+            Arc::clone(&root_scan_slots),
+        )
+        .await;
+        self.finish_metadata_load(generation, artifact, entry)
+    }
+
+    fn finish_metadata_load(
+        &self,
+        generation: u64,
+        artifact: PluginArtifactIdentity,
+        entry: ToolSuggestMetadataEntry,
+    ) -> Result<Arc<ToolSuggestMetadataFragment>, MarketplaceError> {
+        // The caller's plugin descriptor belongs to the generation captured before the load. If a
+        // cache clear raced the load, neither publish nor return that old descriptor as current.
+        if !self.cache_entry_if_current(generation, artifact, entry.clone()) {
+            return Err(MarketplaceError::InvalidPlugin(
+                "tool-suggest plugin metadata changed while loading".to_string(),
+            ));
+        }
+        entry.map_err(MarketplaceError::InvalidPlugin)
     }
 
     fn cached_entry(&self, artifact: &PluginArtifactIdentity) -> Option<ToolSuggestMetadataEntry> {
@@ -260,4 +270,42 @@ async fn load_plugin_metadata(
         app_declarations,
         skill_inventory: Some(skill_inventory),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidated_metadata_load_is_not_published_or_returned() {
+        let cache = ToolSuggestMetadataCache::new();
+        let generation = cache.generation();
+        let artifact = PluginArtifactIdentity {
+            plugin_id: "account-a-plugin".to_string(),
+            source: MarketplacePluginSource::Npm {
+                package: "account-a-plugin".to_string(),
+                version: Some("1.0.0".to_string()),
+                registry: None,
+            },
+        };
+        let entry = Ok(Arc::new(ToolSuggestMetadataFragment {
+            config_name: "account-a-plugin".to_string(),
+            display_name: "Account A Plugin".to_string(),
+            plugin_namespace: None,
+            description: None,
+            mcp_server_names: Vec::new(),
+            app_declarations: Vec::new(),
+            skill_inventory: None,
+        }));
+
+        cache.clear();
+        let result = cache.finish_metadata_load(generation, artifact.clone(), entry);
+
+        assert!(matches!(
+            result,
+            Err(MarketplaceError::InvalidPlugin(message))
+                if message == "tool-suggest plugin metadata changed while loading"
+        ));
+        assert!(cache.cached_entry(&artifact).is_none());
+    }
 }

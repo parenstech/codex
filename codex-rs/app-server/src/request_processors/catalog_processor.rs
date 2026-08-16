@@ -169,6 +169,19 @@ impl CatalogRequestProcessor {
         .map(|response| Some(response.into()))
     }
 
+    pub(crate) async fn model_list_account_neutral(
+        &self,
+        params: ModelListParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let include_hidden = params.include_hidden.unwrap_or(false);
+        paginate_models(
+            supported_bundled_models(include_hidden),
+            params.limit,
+            params.cursor,
+        )
+        .map(|response| Some(response.into()))
+    }
+
     pub(crate) async fn experimental_feature_list(
         &self,
         params: ExperimentalFeatureListParams,
@@ -268,41 +281,7 @@ impl CatalogRequestProcessor {
             http_client_factory,
         )
         .await;
-        let total = models.len();
-
-        if total == 0 {
-            return Ok(ModelListResponse {
-                data: Vec::new(),
-                next_cursor: None,
-            });
-        }
-
-        let effective_limit = limit.unwrap_or(total as u32).max(1) as usize;
-        let effective_limit = effective_limit.min(total);
-        let start = match cursor {
-            Some(cursor) => cursor
-                .parse::<usize>()
-                .map_err(|_| invalid_request(format!("invalid cursor: {cursor}")))?,
-            None => 0,
-        };
-
-        if start > total {
-            return Err(invalid_request(format!(
-                "cursor {start} exceeds total models {total}"
-            )));
-        }
-
-        let end = start.saturating_add(effective_limit).min(total);
-        let items = models[start..end].to_vec();
-        let next_cursor = if end < total {
-            Some(end.to_string())
-        } else {
-            None
-        };
-        Ok(ModelListResponse {
-            data: items,
-            next_cursor,
-        })
+        paginate_models(models, limit, cursor)
     }
 
     async fn list_collaboration_modes(
@@ -345,10 +324,14 @@ impl CatalogRequestProcessor {
             }
             None => self.load_latest_config(/*fallback_cwd*/ None).await?,
         };
-        let auth = self.auth_manager.auth().await;
-        let workspace_codex_plugins_enabled = self
-            .workspace_codex_plugins_enabled(&config, auth.as_ref())
-            .await;
+        let workspace_codex_plugins_enabled =
+            if codex_core::turn_auth::managed_turn_auth_configured() {
+                false
+            } else {
+                let auth = self.auth_manager.auth().await;
+                self.workspace_codex_plugins_enabled(&config, auth.as_ref())
+                    .await
+            };
 
         let data = FEATURES
             .iter()
@@ -500,10 +483,14 @@ impl CatalogRequestProcessor {
         };
 
         let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        let auth = self.auth_manager.auth().await;
-        let workspace_codex_plugins_enabled = self
-            .workspace_codex_plugins_enabled(&config, auth.as_ref())
-            .await;
+        let workspace_codex_plugins_enabled =
+            if codex_core::turn_auth::managed_turn_auth_configured() {
+                false
+            } else {
+                let auth = self.auth_manager.auth().await;
+                self.workspace_codex_plugins_enabled(&config, auth.as_ref())
+                    .await
+            };
         let skills_service = self.thread_manager.skills_service();
         let plugins_manager = self.thread_manager.plugins_manager();
         if force_reload
@@ -628,7 +615,12 @@ impl CatalogRequestProcessor {
             cwds
         };
 
-        let auth = self.auth_manager.auth().await;
+        let managed_turn_auth = codex_core::turn_auth::managed_turn_auth_configured();
+        let auth = if managed_turn_auth {
+            None
+        } else {
+            self.auth_manager.auth().await
+        };
         let plugins_manager = self.thread_manager.plugins_manager();
         let mut data = Vec::new();
         for cwd in cwds {
@@ -656,9 +648,12 @@ impl CatalogRequestProcessor {
                     continue;
                 }
             };
-            let workspace_codex_plugins_enabled = self
-                .workspace_codex_plugins_enabled(&config, auth.as_ref())
-                .await;
+            let workspace_codex_plugins_enabled = if managed_turn_auth {
+                false
+            } else {
+                self.workspace_codex_plugins_enabled(&config, auth.as_ref())
+                    .await
+            };
             let plugins_enabled =
                 config.features.enabled(Feature::Plugins) && workspace_codex_plugins_enabled;
             let plugin_hooks = if plugins_enabled {
@@ -726,4 +721,37 @@ impl CatalogRequestProcessor {
             })
             .map_err(|err| internal_error(format!("failed to update skill settings: {err}")))
     }
+}
+
+fn paginate_models(
+    models: Vec<codex_app_server_protocol::Model>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+) -> Result<ModelListResponse, JSONRPCErrorError> {
+    let total = models.len();
+    if total == 0 {
+        return Ok(ModelListResponse {
+            data: Vec::new(),
+            next_cursor: None,
+        });
+    }
+
+    let effective_limit = limit.unwrap_or(total as u32).max(1) as usize;
+    let effective_limit = effective_limit.min(total);
+    let start = match cursor {
+        Some(cursor) => cursor
+            .parse::<usize>()
+            .map_err(|_| invalid_request(format!("invalid cursor: {cursor}")))?,
+        None => 0,
+    };
+    if start > total {
+        return Err(invalid_request(format!(
+            "cursor {start} exceeds total models {total}"
+        )));
+    }
+
+    let end = start.saturating_add(effective_limit).min(total);
+    let data = models[start..end].to_vec();
+    let next_cursor = (end < total).then(|| end.to_string());
+    Ok(ModelListResponse { data, next_cursor })
 }

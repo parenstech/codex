@@ -118,7 +118,7 @@ async fn split_homes_support_backfill_listing_and_paginated_history() {
             SessionSource::Exec,
             /*thread_source*/ None,
             "test-originator".to_string(),
-            BaseInstructions::default(),
+            Some(BaseInstructions::default()),
             Vec::new(),
         )
         .with_history_mode(ThreadHistoryMode::Paginated)
@@ -2254,7 +2254,7 @@ async fn create_paginated_subagent_thread(
             source: SessionSource::Exec,
             thread_source: None,
             originator: "test_originator".to_string(),
-            base_instructions: BaseInstructions::default(),
+            base_instructions: Some(BaseInstructions::default()),
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,

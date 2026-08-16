@@ -183,17 +183,20 @@ pub(crate) async fn run_turn(
     }
 
     let user_input = turn_user_input(&input);
-    let (required_servers, mentioned_plugins) =
-        match required_mcp_servers_for_input(&sess, turn_context.as_ref(), &user_input)
-            .or_cancel(&cancellation_token)
-            .await
-        {
-            Ok(requirements) => requirements,
-            Err(err) => {
-                run_hooks_and_record_inputs(&sess, &turn_context, &input).await;
-                return Err(err.into());
-            }
-        };
+    let (required_servers, mentioned_plugins) = match Box::pin(required_mcp_servers_for_input(
+        &sess,
+        turn_context.as_ref(),
+        &user_input,
+    ))
+    .or_cancel(&cancellation_token)
+    .await
+    {
+        Ok(requirements) => requirements,
+        Err(err) => {
+            run_hooks_and_record_inputs(&sess, &turn_context, &input).await;
+            return Err(err.into());
+        }
+    };
 
     // run_turn owns the step used to seed context and make the first sampling request.
     let first_step_context = match sess
@@ -303,11 +306,11 @@ pub(crate) async fn run_turn(
             }
             None => {
                 let pending_user_input = turn_user_input(&pending_input);
-                let (required_servers, _) = required_mcp_servers_for_input(
+                let (required_servers, _) = Box::pin(required_mcp_servers_for_input(
                     &sess,
                     turn_context.as_ref(),
                     &pending_user_input,
-                )
+                ))
                 .or_cancel(&cancellation_token)
                 .await?;
                 sess.capture_step_context_with_required_mcp_servers(
@@ -609,7 +612,9 @@ fn turn_user_input(input: &[TurnInput]) -> Vec<UserInput> {
         .iter()
         .filter_map(|item| match item {
             TurnInput::UserInput { content, .. } => Some(content.as_slice()),
-            TurnInput::ResponseItem(_) | TurnInput::InterAgentCommunication(_) => None,
+            TurnInput::ResponseItem(_)
+            | TurnInput::InterAgentCommunication(_)
+            | TurnInput::AdditionalContext(_) => None,
         })
         .flatten()
         .cloned()
@@ -663,9 +668,14 @@ async fn required_mcp_servers_for_input(
     }));
 
     let connector_slug_counts = if turn_context.apps_enabled() && !mentions.plain_names.is_empty() {
+        // Keep the AuthManager refresh state machine out of the already-large
+        // run-turn future layout.
+        let auth = Box::pin(sess.services.auth_manager.auth()).await;
         let cached_connectors =
-            connectors::list_cached_accessible_connectors_from_mcp_tools(&turn_context.config)
-                .await;
+            connectors::list_cached_accessible_connectors_from_mcp_tools_with_auth(
+                &turn_context.config,
+                auth.as_ref(),
+            );
         let accessible_connectors = match cached_connectors {
             Some(connectors) => connectors,
             None => sess
@@ -944,7 +954,9 @@ async fn track_turn_resolved_config_analytics(
                 .iter()
                 .filter_map(|item| match item {
                     TurnInput::UserInput { content, .. } => Some(content.as_slice()),
-                    TurnInput::ResponseItem(_) | TurnInput::InterAgentCommunication(_) => None,
+                    TurnInput::ResponseItem(_)
+                    | TurnInput::InterAgentCommunication(_)
+                    | TurnInput::AdditionalContext(_) => None,
                 })
                 .flatten()
                 .filter(|item| {
@@ -1318,7 +1330,7 @@ async fn run_sampling_request(
     let turn_context = Arc::clone(&step_context.turn);
     let router = Arc::clone(&step_context.tool_router);
 
-    let base_instructions = sess.get_base_instructions().await;
+    let base_instructions = turn_context.base_instructions.clone();
 
     let tool_runtime = ToolCallRuntime::new(
         Arc::clone(&sess),

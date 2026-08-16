@@ -61,6 +61,7 @@ async fn forward_events_filters_private_events_before_blocked_send_is_cancelled(
         rx_event: rx_events,
         agent_status,
         session_loop_termination: completed_session_loop_termination(),
+        pending_admission_registry: Default::default(),
     });
 
     let (tx_out, rx_out) = bounded(1);
@@ -160,6 +161,7 @@ async fn forward_ops_preserves_submission_trace_context() {
         rx_event: rx_events,
         agent_status,
         session_loop_termination: completed_session_loop_termination(),
+        pending_admission_registry: Default::default(),
     });
     let (tx_ops, rx_ops) = bounded(1);
     let cancel = CancellationToken::new();
@@ -246,6 +248,7 @@ async fn handle_request_permissions_uses_tool_call_id_for_round_trip() {
         rx_event: rx_events_child,
         agent_status,
         session_loop_termination: completed_session_loop_termination(),
+        pending_admission_registry: Default::default(),
     });
 
     let call_id = "tool-call-1".to_string();
@@ -342,6 +345,7 @@ async fn handle_request_user_input_preserves_non_blocking_flag_for_round_trip() 
         rx_event: rx_events_child,
         agent_status,
         session_loop_termination: completed_session_loop_termination(),
+        pending_admission_registry: Default::default(),
     });
     let pending_mcp_invocations = Arc::new(Mutex::new(HashMap::new()));
     let cancel_token = CancellationToken::new();
@@ -445,6 +449,7 @@ async fn handle_exec_approval_uses_call_id_for_guardian_review_and_approval_id_f
         rx_event: rx_events_child,
         agent_status,
         session_loop_termination: completed_session_loop_termination(),
+        pending_admission_registry: Default::default(),
     });
 
     let cancel_token = CancellationToken::new();

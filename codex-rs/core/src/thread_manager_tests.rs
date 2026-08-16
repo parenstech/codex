@@ -45,6 +45,31 @@ use wiremock::MockServer;
 const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
 
 #[tokio::test]
+async fn synchronous_plugin_callback_invalidation_dirties_loaded_sessions_before_return() {
+    let (session, _turn_context) = make_session_and_context().await;
+    let session = Arc::new(session);
+    let registered_sessions = std::sync::Mutex::new(vec![Arc::downgrade(&session)]);
+    let generation_before = session.account_runtime_generation_for_tests();
+
+    invalidate_registered_account_runtime_sessions(&registered_sessions);
+
+    assert_eq!(
+        session.account_runtime_generation_for_tests(),
+        generation_before.wrapping_add(1),
+        "the synchronous callback boundary must publish dirtiness before returning"
+    );
+    drop(session);
+    invalidate_registered_account_runtime_sessions(&registered_sessions);
+    assert!(
+        registered_sessions
+            .lock()
+            .expect("registered sessions lock")
+            .is_empty(),
+        "dead sessions should not accumulate in the callback registry"
+    );
+}
+
+#[tokio::test]
 async fn child_session_inherits_client_mcp_extensions() {
     let temp_dir = tempdir().expect("tempdir");
     let mut config = test_config().await;
@@ -88,6 +113,273 @@ async fn child_session_inherits_client_mcp_extensions() {
             ),
         ]))
     );
+}
+
+fn forked_remote_handle_history() -> InitialHistory {
+    InitialHistory::Forked(vec![RolloutItem::ResponseItem(ResponseItem::Message {
+        id: None,
+        role: "user".to_string(),
+        content: vec![ContentItem::InputText {
+            text: "inspect sediment://account-a-file".to_string(),
+        }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    })])
+}
+
+async fn spawn_test_fork_with_owner(
+    manager: &ThreadManager,
+    config: Config,
+    initial_history: InitialHistory,
+    live_managed_fork_owner: Option<LiveManagedForkOwner>,
+) -> NewThread {
+    let agent_control = manager.agent_control_for_config(&config);
+    let options = StartThreadOptions {
+        initial_history,
+        ..StartThreadOptions::new(config)
+    };
+    let mut request = ThreadSpawnRequest::new(
+        options,
+        Arc::clone(&manager.state.auth_manager),
+        agent_control,
+    );
+    request.live_managed_fork_owner = live_managed_fork_owner;
+    manager
+        .state
+        .spawn_thread(request)
+        .await
+        .expect("spawn test fork")
+}
+
+#[tokio::test]
+async fn managed_fork_provenance_seeds_scoped_history_before_registration() {
+    let temp_dir = tempdir().expect("tempdir");
+    let mut config = test_config().await;
+    config.codex_home = temp_dir.path().join("codex-home").abs();
+    config.cwd = config.codex_home.abs();
+    std::fs::create_dir_all(&config.codex_home).expect("create codex home");
+    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+
+    let child = spawn_test_fork_with_owner(
+        &manager,
+        config,
+        forked_remote_handle_history(),
+        Some(LiveManagedForkOwner("account-a".to_string())),
+    )
+    .await;
+
+    child
+        .thread
+        .session
+        .prepare_account_rebind_for_selection(
+            Some("account-a"),
+            /*durable_prior_account_id*/ None,
+            /*current_input_account_scoped*/ false,
+        )
+        .await
+        .expect("copied account-A history should retain account-A provenance");
+    assert!(
+        child
+            .thread
+            .session
+            .prepare_account_rebind_for_selection(
+                Some("account-b"),
+                /*durable_prior_account_id*/ None,
+                /*current_input_account_scoped*/ false,
+            )
+            .await
+            .is_err(),
+        "copied account-A history must refuse account B"
+    );
+}
+
+#[tokio::test]
+async fn managed_fork_provenance_seeds_neutral_history_for_first_scoped_input() {
+    let temp_dir = tempdir().expect("tempdir");
+    let mut config = test_config().await;
+    config.codex_home = temp_dir.path().join("codex-home").abs();
+    config.cwd = config.codex_home.abs();
+    std::fs::create_dir_all(&config.codex_home).expect("create codex home");
+    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+
+    let child = spawn_test_fork_with_owner(
+        &manager,
+        config,
+        InitialHistory::Forked(Vec::new()),
+        Some(LiveManagedForkOwner("account-a".to_string())),
+    )
+    .await;
+
+    child
+        .thread
+        .session
+        .prepare_account_rebind_for_selection(
+            Some("account-a"),
+            /*durable_prior_account_id*/ None,
+            /*current_input_account_scoped*/ true,
+        )
+        .await
+        .expect("the first scoped child input should use the live parent's account");
+}
+
+#[tokio::test]
+async fn managed_fork_provenance_is_absent_for_generic_and_cold_forks() {
+    let temp_dir = tempdir().expect("tempdir");
+    let mut config = test_config().await;
+    config.codex_home = temp_dir.path().join("codex-home").abs();
+    config.cwd = config.codex_home.abs();
+    std::fs::create_dir_all(&config.codex_home).expect("create codex home");
+    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+
+    let generic_fork = spawn_test_fork_with_owner(
+        &manager,
+        config.clone(),
+        forked_remote_handle_history(),
+        None,
+    )
+    .await;
+    assert!(
+        generic_fork
+            .thread
+            .session
+            .prepare_account_rebind_for_selection(
+                Some("account-a"),
+                /*durable_prior_account_id*/ None,
+                /*current_input_account_scoped*/ false,
+            )
+            .await
+            .is_err(),
+        "a generic copied fork must not inherit the process account"
+    );
+
+    let source = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await
+        .expect("start cold-resume source");
+    source
+        .thread
+        .inject_user_message_without_turn("inspect sediment://cold-account-a-file".to_string())
+        .await;
+    source.thread.ensure_rollout_materialized().await;
+    source
+        .thread
+        .flush_rollout()
+        .await
+        .expect("flush cold-resume source");
+    let rollout_path = source
+        .thread
+        .rollout_path()
+        .expect("materialized source rollout path");
+    source
+        .thread
+        .shutdown_and_wait()
+        .await
+        .expect("shut down cold-resume source");
+    manager.remove_thread(&source.thread_id).await;
+
+    let cold_resume = manager
+        .resume_thread_from_rollout(
+            config,
+            rollout_path,
+            manager.auth_manager(),
+            /*parent_trace*/ None,
+            ClientMcpExtensions::default(),
+        )
+        .await
+        .expect("cold resume stored scoped thread");
+    assert!(
+        cold_resume
+            .thread
+            .session
+            .prepare_account_rebind_for_selection(
+                Some("account-a"),
+                /*durable_prior_account_id*/ None,
+                /*current_input_account_scoped*/ false,
+            )
+            .await
+            .is_err(),
+        "cold resumed history must not inherit an unrelated process account"
+    );
+}
+
+#[test]
+fn managed_fork_provenance_rejects_pending_or_unmanaged_parent_turn() {
+    let mut active_turn = crate::state::ActiveTurn::default();
+    active_turn.pending_admission = Some(Arc::new(crate::state::PendingAdmission::new(
+        "pending-turn".to_string(),
+    )));
+
+    assert_eq!(live_managed_fork_owner_from_active_turn(&active_turn), None);
+}
+
+#[test]
+fn managed_fork_provenance_requires_exact_tool_fork_lineage() {
+    let parent_thread_id = ThreadId::new();
+    let other_thread_id = ThreadId::new();
+    let history = InitialHistory::Forked(Vec::new());
+    let source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+        parent_thread_id,
+        depth: 1,
+        agent_path: None,
+        agent_nickname: None,
+        agent_role: None,
+    });
+
+    assert_eq!(
+        live_managed_fork_parent(
+            &history,
+            &source,
+            Some(parent_thread_id),
+            Some(parent_thread_id),
+        ),
+        Some(parent_thread_id)
+    );
+    for (candidate_history, candidate_source, parent, forked_from) in [
+        (
+            InitialHistory::Forked(Vec::new()),
+            source.clone(),
+            Some(other_thread_id),
+            Some(parent_thread_id),
+        ),
+        (
+            InitialHistory::Forked(Vec::new()),
+            source.clone(),
+            Some(parent_thread_id),
+            Some(other_thread_id),
+        ),
+        (
+            InitialHistory::New,
+            source,
+            Some(parent_thread_id),
+            Some(parent_thread_id),
+        ),
+        (
+            InitialHistory::Forked(Vec::new()),
+            SessionSource::Exec,
+            Some(parent_thread_id),
+            Some(parent_thread_id),
+        ),
+    ] {
+        assert_eq!(
+            live_managed_fork_parent(&candidate_history, &candidate_source, parent, forked_from,),
+            None
+        );
+    }
 }
 
 struct FakeAgentGraphStore {
@@ -532,7 +824,7 @@ async fn code_mode_session_provider_is_shared_across_threads() {
 }
 
 #[tokio::test]
-async fn mcp_invalidation_refreshes_threads_that_are_still_starting() {
+async fn synchronous_account_runtime_invalidation_refreshes_threads_that_are_still_starting() {
     struct BlockingThreadStartup {
         entered: tokio::sync::Notify,
         release: tokio::sync::Notify,
@@ -612,7 +904,7 @@ async fn mcp_invalidation_refreshes_threads_that_are_still_starting() {
         .await
         .expect("thread should enter its startup lifecycle");
     assert!(manager.list_thread_ids().await.is_empty());
-    manager.invalidate_mcp_runtimes().await;
+    manager.invalidate_account_scoped_runtimes_now();
     observer.release.notify_one();
     starting
         .await

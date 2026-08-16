@@ -246,6 +246,17 @@ enum DebugSubcommand {
     /// Internal: reset local memory state for a fresh start.
     #[clap(hide = true)]
     ClearMemories,
+
+    /// Print the managed turn-auth patch capabilities.
+    #[clap(hide = true)]
+    TurnAuthCapabilities(DebugTurnAuthCapabilitiesCommand),
+}
+
+#[derive(Debug, Parser)]
+struct DebugTurnAuthCapabilitiesCommand {
+    /// Emit the capability descriptor as JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -1011,6 +1022,10 @@ async fn cli_main(
     if let Some(subcommand) = subcommand.as_ref() {
         profile_v2_for_subcommand(&interactive, subcommand)?;
     }
+    reject_managed_turn_auth_credential_mutation(
+        codex_core::turn_auth::managed_turn_auth_configured(),
+        &subcommand,
+    )?;
 
     match subcommand {
         None => {
@@ -1580,6 +1595,20 @@ async fn cli_main(
                     "debug clear-memories",
                 )?;
                 run_debug_clear_memories_command(&root_config_overrides).await?;
+            }
+            DebugSubcommand::TurnAuthCapabilities(cmd) => {
+                reject_remote_mode_for_subcommand(
+                    root_remote.as_deref(),
+                    root_remote_auth_token_env.as_deref(),
+                    "debug turn-auth-capabilities",
+                )?;
+                if !cmd.json {
+                    anyhow::bail!("`codex debug turn-auth-capabilities` requires --json");
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string(&codex_core::turn_auth::turn_auth_capabilities())?
+                );
             }
         },
         Some(Subcommand::Execpolicy(ExecpolicyCommand { sub })) => match sub {
@@ -2260,6 +2289,32 @@ fn unsupported_subcommand_name_for_strict_config(
         Some(Subcommand::StdioToUds(_)) => Some("stdio-to-uds"),
         Some(Subcommand::Features(_)) => Some("features"),
     }
+}
+
+fn reject_managed_turn_auth_credential_mutation(
+    managed_turn_auth: bool,
+    subcommand: &Option<Subcommand>,
+) -> anyhow::Result<()> {
+    if !managed_turn_auth
+        || matches!(
+            subcommand,
+            Some(Subcommand::Login(LoginCommand {
+                action: Some(LoginSubcommand::Status),
+                ..
+            }))
+        )
+    {
+        return Ok(());
+    }
+
+    let command = match subcommand {
+        Some(Subcommand::Login(_)) => "login",
+        Some(Subcommand::Logout(_)) => "logout",
+        _ => return Ok(()),
+    };
+    anyhow::bail!(
+        "`codex {command}` is disabled while managed per-turn authentication is active; update credentials through the account manager"
+    )
 }
 
 fn reject_strict_config_for_app_server_subcommand(
@@ -3182,6 +3237,58 @@ mod tests {
         };
 
         assert!(cmd.bundled);
+    }
+
+    #[test]
+    fn debug_turn_auth_capabilities_requires_json_flag() {
+        let cli =
+            MultitoolCli::try_parse_from(["codex", "debug", "turn-auth-capabilities", "--json"])
+                .expect("parse");
+
+        let Some(Subcommand::Debug(DebugCommand {
+            subcommand: DebugSubcommand::TurnAuthCapabilities(cmd),
+        })) = cli.subcommand
+        else {
+            panic!("expected debug turn-auth-capabilities subcommand");
+        };
+
+        assert!(cmd.json);
+    }
+
+    fn managed_credential_policy_from_args(
+        args: &[&str],
+        managed_turn_auth: bool,
+    ) -> anyhow::Result<()> {
+        let cli = MultitoolCli::try_parse_from(args).expect("parse credential command");
+        reject_managed_turn_auth_credential_mutation(managed_turn_auth, &cli.subcommand)
+    }
+
+    #[test]
+    fn managed_turn_auth_rejects_every_credential_mutating_login_shape() {
+        for args in [
+            vec!["codex", "login"],
+            vec!["codex", "login", "--with-api-key"],
+            vec!["codex", "login", "--with-access-token"],
+            vec!["codex", "login", "--device-auth"],
+            vec!["codex", "logout"],
+        ] {
+            let error = managed_credential_policy_from_args(&args, true)
+                .expect_err("managed credential mutation must be rejected");
+            assert!(
+                error.to_string().contains("account manager"),
+                "unexpected managed auth rejection: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_turn_auth_allows_login_status_and_unmanaged_credentials() {
+        managed_credential_policy_from_args(&["codex", "login", "status"], true)
+            .expect("login status is read-only");
+        managed_credential_policy_from_args(&["codex", "login"], false)
+            .expect("stock login remains available without the broker");
+        managed_credential_policy_from_args(&["codex", "logout"], false)
+            .expect("stock logout remains available without the broker");
     }
 
     #[test]

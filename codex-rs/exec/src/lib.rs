@@ -162,6 +162,36 @@ use crate::event_processor::EventProcessor;
 const DEFAULT_ANALYTICS_ENABLED: bool = true;
 const EXEC_DEFAULT_LOG_FILTER: &str = "error,opentelemetry_sdk=off,opentelemetry_otlp=off";
 
+async fn cloud_config_bundle_for_startup<F, Fut>(
+    speculative_account_startup_suppressed: bool,
+    load_from_storage: F,
+) -> CloudConfigBundleLoader
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = CloudConfigBundleLoader>,
+{
+    if speculative_account_startup_suppressed {
+        CloudConfigBundleLoader::default()
+    } else {
+        load_from_storage().await
+    }
+}
+
+async fn enforce_login_restrictions_for_startup<F, Fut>(
+    speculative_account_startup_suppressed: bool,
+    enforce: F,
+) -> std::io::Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = std::io::Result<()>>,
+{
+    if speculative_account_startup_suppressed {
+        Ok(())
+    } else {
+        enforce().await
+    }
+}
+
 enum InitialOperation {
     UserTurn {
         items: Vec<UserInput>,
@@ -340,9 +370,15 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     )
     .await;
     let bootstrap_config_toml = &bootstrap_config.config_toml;
-    let cloud_config_bundle = cloud_config_bundle_loader_for_storage(
-        bootstrap_auth_config(&codex_home, &bootstrap_config)?,
-        /*enable_codex_api_key_env*/ false,
+    let bootstrap_auth_config = bootstrap_auth_config(&codex_home, &bootstrap_config)?;
+    let cloud_config_bundle = cloud_config_bundle_for_startup(
+        codex_core::turn_auth::speculative_account_startup_suppressed(),
+        || {
+            cloud_config_bundle_loader_for_storage(
+                bootstrap_auth_config,
+                /*enable_codex_api_key_env*/ false,
+            )
+        },
     )
     .await;
     let run_cli_overrides = cli_kv_overrides.clone();
@@ -459,7 +495,13 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
 
     set_default_client_residency_requirement(config.enforce_residency.value());
 
-    if let Err(err) = enforce_login_restrictions(&config.auth_config()).await {
+    let auth_config = config.auth_config();
+    if let Err(err) = enforce_login_restrictions_for_startup(
+        codex_core::turn_auth::speculative_account_startup_suppressed(),
+        || enforce_login_restrictions(&auth_config),
+    )
+    .await
+    {
         eprintln!("{err}");
         std::process::exit(1);
     }

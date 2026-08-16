@@ -26,6 +26,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use tempfile::tempdir;
+use tokio::sync::Semaphore;
 
 #[path = "model_info_overrides_tests.rs"]
 mod model_info_overrides_tests;
@@ -95,11 +96,145 @@ struct TestModelsEndpoint {
 }
 
 #[derive(Debug)]
+struct BarrierModelsEndpoint {
+    responses: Mutex<VecDeque<Vec<ModelInfo>>>,
+    fetch_count: AtomicUsize,
+    started: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+}
+
+impl BarrierModelsEndpoint {
+    fn new(responses: Vec<Vec<ModelInfo>>) -> Arc<Self> {
+        Arc::new(Self {
+            responses: Mutex::new(responses.into()),
+            fetch_count: AtomicUsize::new(0),
+            started: Arc::new(Semaphore::new(0)),
+            release: Arc::new(Semaphore::new(0)),
+        })
+    }
+
+    async fn wait_until_fetch_started(&self) {
+        self.started
+            .acquire()
+            .await
+            .expect("started semaphore should remain open")
+            .forget();
+    }
+
+    fn release_fetch(&self) {
+        self.release.add_permits(1);
+    }
+}
+
+impl ModelsEndpointClient for BarrierModelsEndpoint {
+    fn has_command_auth(&self) -> bool {
+        false
+    }
+
+    fn uses_codex_backend(&self) -> ModelsEndpointFuture<'_, bool> {
+        Box::pin(async { true })
+    }
+
+    fn list_models<'a>(
+        &'a self,
+        _client_version: &'a str,
+        _http_client_factory: HttpClientFactory,
+    ) -> ModelsEndpointFuture<'a, CoreResult<(Vec<ModelInfo>, Option<String>)>> {
+        Box::pin(async move {
+            let fetch_number = self.fetch_count.fetch_add(1, Ordering::SeqCst);
+            let models = self
+                .responses
+                .lock()
+                .expect("responses lock should not be poisoned")
+                .pop_front()
+                .unwrap_or_default();
+            self.started.add_permits(1);
+            self.release
+                .acquire()
+                .await
+                .expect("release semaphore should remain open")
+                .forget();
+            Ok((models, Some(format!("etag-{fetch_number}"))))
+        })
+    }
+}
+
+#[derive(Debug)]
 struct TestModelsCache {
     entry: Mutex<Option<ModelsCacheEntry>>,
     load_error: bool,
     store_error: bool,
     stored_entries: Mutex<Vec<ModelsCacheEntry>>,
+}
+
+#[derive(Debug)]
+struct BarrierModelsCache {
+    entry: Mutex<Option<ModelsCacheEntry>>,
+    started: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+}
+
+impl BarrierModelsCache {
+    fn with_entry(entry: ModelsCacheEntry) -> Arc<Self> {
+        Arc::new(Self {
+            entry: Mutex::new(Some(entry)),
+            started: Arc::new(Semaphore::new(0)),
+            release: Arc::new(Semaphore::new(0)),
+        })
+    }
+
+    async fn wait_until_load_started(&self) {
+        self.started
+            .acquire()
+            .await
+            .expect("started semaphore should remain open")
+            .forget();
+    }
+
+    fn release_load(&self) {
+        self.release.add_permits(1);
+    }
+}
+
+impl ModelsCache for BarrierModelsCache {
+    fn load<'a>(
+        &'a self,
+        _client_version: &'a str,
+    ) -> ModelsCacheFuture<'a, Result<Option<ModelsCacheEntry>, ModelsCacheError>> {
+        Box::pin(async move {
+            self.started.add_permits(1);
+            self.release
+                .acquire()
+                .await
+                .expect("release semaphore should remain open")
+                .forget();
+            Ok(self
+                .entry
+                .lock()
+                .expect("cache entry lock should not be poisoned")
+                .clone())
+        })
+    }
+
+    fn store<'a>(
+        &'a self,
+        entry: &'a ModelsCacheEntry,
+    ) -> ModelsCacheFuture<'a, Result<(), ModelsCacheError>> {
+        Box::pin(async move {
+            *self
+                .entry
+                .lock()
+                .expect("cache entry lock should not be poisoned") = Some(entry.clone());
+            Ok(())
+        })
+    }
+
+    fn refresh_ttl<'a>(
+        &'a self,
+        _client_version: &'a str,
+    ) -> ModelsCacheFuture<'a, Result<(), ModelsCacheError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 impl TestModelsCache {
@@ -556,6 +691,169 @@ async fn injected_cache_ttl_refresh_preserves_cached_payload() {
         Some(crate::client_version_to_whole())
     );
     assert_eq!(stored_entries[0].models, cached_models);
+}
+
+#[tokio::test]
+async fn auth_rebind_fences_a_delayed_remote_fetch_before_publishing_account_b() {
+    let account_a_models = vec![remote_model("account-a", "Account A", /*priority*/ 0)];
+    let account_b_models = vec![remote_model("account-b", "Account B", /*priority*/ 0)];
+    let endpoint = BarrierModelsEndpoint::new(vec![account_a_models, account_b_models.clone()]);
+    let manager = Arc::new(OpenAiModelsManager::new_without_cache(
+        endpoint.clone(),
+        Some(AuthManager::from_auth_for_testing(
+            CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        )),
+    ));
+
+    assert!(
+        manager
+            .rebind_auth_identity(Some("account-a".to_string()))
+            .await
+    );
+    let stale_refresh = {
+        let manager = manager.clone();
+        tokio::spawn(async move {
+            manager
+                .raw_model_catalog(RefreshStrategy::Online, DEFAULT_HTTP_CLIENT_FACTORY)
+                .await
+        })
+    };
+    endpoint.wait_until_fetch_started().await;
+
+    assert!(
+        manager
+            .rebind_auth_identity(Some("account-b".to_string()))
+            .await
+    );
+    endpoint.release_fetch();
+    let stale_catalog = stale_refresh.await.expect("stale refresh task should join");
+    assert!(
+        stale_catalog
+            .models
+            .iter()
+            .all(|model| model.slug != "account-a"),
+        "the old account catalog must be invisible after rebind"
+    );
+
+    endpoint.release_fetch();
+    let refreshed_catalog = manager
+        .raw_model_catalog(RefreshStrategy::Online, DEFAULT_HTTP_CLIENT_FACTORY)
+        .await;
+    assert_eq!(refreshed_catalog.models, account_b_models);
+}
+
+#[tokio::test]
+async fn auth_rebind_fences_a_delayed_disk_cache_load() {
+    let client_version = crate::client_version_to_whole();
+    let cache = BarrierModelsCache::with_entry(ModelsCacheEntry {
+        fetched_at: Utc::now(),
+        etag: Some("account-a-etag".to_string()),
+        client_version: Some(client_version),
+        models: vec![remote_model("account-a-cache", "Account A Cache", 0)],
+    });
+    let account_b_models = vec![remote_model("account-b", "Account B", /*priority*/ 0)];
+    let endpoint = TestModelsEndpoint::new(vec![account_b_models.clone()]);
+    let manager = Arc::new(OpenAiModelsManager::new_with_cache(
+        cache.clone(),
+        endpoint.clone(),
+        Some(AuthManager::from_auth_for_testing(
+            CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        )),
+    ));
+
+    let stale_load = {
+        let manager = manager.clone();
+        tokio::spawn(async move {
+            manager
+                .raw_model_catalog(
+                    RefreshStrategy::OnlineIfUncached,
+                    DEFAULT_HTTP_CLIENT_FACTORY,
+                )
+                .await
+        })
+    };
+    cache.wait_until_load_started().await;
+
+    assert!(
+        manager
+            .rebind_auth_identity(Some("account-b".to_string()))
+            .await
+    );
+    cache.release_load();
+    let stale_catalog = stale_load.await.expect("stale cache task should join");
+    assert!(
+        stale_catalog
+            .models
+            .iter()
+            .all(|model| model.slug != "account-a-cache"),
+        "a cache read from the old generation must not publish after rebind"
+    );
+
+    let refreshed_catalog = manager
+        .raw_model_catalog(
+            RefreshStrategy::OnlineIfUncached,
+            DEFAULT_HTTP_CLIENT_FACTORY,
+        )
+        .await;
+    assert_eq!(refreshed_catalog.models, account_b_models);
+    assert_eq!(
+        endpoint.fetch_count(),
+        1,
+        "rebound identity must bypass disk cache"
+    );
+}
+
+#[tokio::test]
+async fn rebinding_the_same_account_retains_the_remote_catalog() {
+    let account_models = vec![remote_model("account-a", "Account A", /*priority*/ 0)];
+    let endpoint = BarrierModelsEndpoint::new(vec![account_models.clone()]);
+    let manager = OpenAiModelsManager::new_without_cache(
+        endpoint.clone(),
+        Some(AuthManager::from_auth_for_testing(
+            CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        )),
+    );
+
+    assert!(
+        manager
+            .rebind_auth_identity(Some("account-a".to_string()))
+            .await
+    );
+    endpoint.release_fetch();
+    manager
+        .refresh_available_models(RefreshStrategy::Online, &DEFAULT_HTTP_CLIENT_FACTORY)
+        .await
+        .expect("initial refresh succeeds");
+    assert_eq!(manager.get_remote_models().await, account_models);
+    assert_eq!(
+        manager.catalog_state.read().await.etag.as_deref(),
+        Some("etag-0")
+    );
+
+    assert!(
+        !manager
+            .rebind_auth_identity(Some("account-a".to_string()))
+            .await
+    );
+    assert_eq!(manager.get_remote_models().await, account_models);
+    assert_eq!(
+        manager.catalog_state.read().await.etag.as_deref(),
+        Some("etag-0")
+    );
+
+    assert!(
+        manager
+            .rebind_auth_identity(Some("account-b".to_string()))
+            .await
+    );
+    assert!(
+        manager
+            .get_remote_models()
+            .await
+            .iter()
+            .all(|model| model.slug != "account-a")
+    );
+    assert_eq!(manager.catalog_state.read().await.etag, None);
 }
 
 async fn chatgpt_auth_tokens_for_tests(codex_home: &Path) -> CodexAuth {

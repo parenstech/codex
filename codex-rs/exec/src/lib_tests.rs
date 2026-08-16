@@ -14,8 +14,87 @@ use std::io;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use tempfile::tempdir;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+#[tokio::test]
+async fn suppressed_startup_never_constructs_storage_cloud_config_loader() {
+    let storage_loader_calls = Arc::new(AtomicUsize::new(0));
+    let observed_calls = Arc::clone(&storage_loader_calls);
+
+    let loader = cloud_config_bundle_for_startup(
+        /*speculative_account_startup_suppressed*/ true,
+        move || async move {
+            observed_calls.fetch_add(1, Ordering::SeqCst);
+            CloudConfigBundleLoader::default()
+        },
+    )
+    .await;
+
+    assert_eq!(storage_loader_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        loader
+            .get()
+            .await
+            .expect("default loader should resolve")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn ordinary_startup_constructs_storage_cloud_config_loader_once() {
+    let storage_loader_calls = Arc::new(AtomicUsize::new(0));
+    let observed_calls = Arc::clone(&storage_loader_calls);
+
+    let _loader = cloud_config_bundle_for_startup(
+        /*speculative_account_startup_suppressed*/ false,
+        move || async move {
+            observed_calls.fetch_add(1, Ordering::SeqCst);
+            CloudConfigBundleLoader::default()
+        },
+    )
+    .await;
+
+    assert_eq!(storage_loader_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn suppressed_startup_never_enforces_launch_home_login_restrictions() {
+    let restriction_calls = Arc::new(AtomicUsize::new(0));
+    let observed_calls = Arc::clone(&restriction_calls);
+
+    let result = enforce_login_restrictions_for_startup(
+        /*speculative_account_startup_suppressed*/ true,
+        move || async move {
+            observed_calls.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::other("must not run"))
+        },
+    )
+    .await;
+
+    assert!(result.is_ok());
+    assert_eq!(restriction_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn ordinary_startup_enforces_launch_home_login_restrictions_once() {
+    let restriction_calls = Arc::new(AtomicUsize::new(0));
+    let observed_calls = Arc::clone(&restriction_calls);
+
+    let result = enforce_login_restrictions_for_startup(
+        /*speculative_account_startup_suppressed*/ false,
+        move || async move {
+            observed_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .await;
+
+    assert!(result.is_ok());
+    assert_eq!(restriction_calls.load(Ordering::SeqCst), 1);
+}
 
 fn test_tracing_subscriber() -> impl tracing::Subscriber + Send + Sync {
     let provider = SdkTracerProvider::builder().build();

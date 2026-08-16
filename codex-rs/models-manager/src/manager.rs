@@ -82,6 +82,13 @@ type SharedModelsEndpointClient = Arc<dyn ModelsEndpointClient>;
 
 /// Coordinates model discovery plus cached metadata on disk.
 pub trait ModelsManager: fmt::Debug + Send + Sync {
+    /// Rebind account-scoped catalog state to `account_id`.
+    ///
+    /// Returns `true` when the identity changed. A changed identity invalidates the in-memory
+    /// remote catalog and ETag before this future resolves. Callers should then request an online
+    /// refresh before admitting work that depends on account-scoped model availability.
+    fn rebind_auth_identity(&self, account_id: Option<String>) -> ModelsManagerFuture<'_, bool>;
+
     /// List all available models, refreshing according to the specified strategy.
     ///
     /// Returns model presets sorted by priority and filtered by auth mode and visibility.
@@ -216,11 +223,19 @@ pub type SharedModelsManager = Arc<dyn ModelsManager>;
 /// OpenAI-compatible model manager backed by bundled models, cache, and `/models`.
 #[derive(Debug)]
 pub struct OpenAiModelsManager {
-    remote_models: RwLock<Vec<ModelInfo>>,
-    etag: RwLock<Option<String>>,
+    catalog_state: RwLock<RemoteCatalogState>,
     cache: Option<Arc<dyn ModelsCache>>,
     endpoint_client: SharedModelsEndpointClient,
     auth_manager: Option<Arc<AuthManager>>,
+}
+
+#[derive(Debug)]
+struct RemoteCatalogState {
+    remote_models: Vec<ModelInfo>,
+    etag: Option<String>,
+    auth_identity: Option<String>,
+    generation: u64,
+    disk_cache_allowed: bool,
 }
 
 /// Static model manager backed by an authoritative in-process catalog.
@@ -275,8 +290,13 @@ impl OpenAiModelsManager {
     ) -> Self {
         let remote_models = load_remote_models_from_file().unwrap_or_default();
         Self {
-            remote_models: RwLock::new(remote_models),
-            etag: RwLock::new(None),
+            catalog_state: RwLock::new(RemoteCatalogState {
+                remote_models,
+                etag: None,
+                auth_identity: None,
+                generation: 0,
+                disk_cache_allowed: true,
+            }),
             cache,
             endpoint_client,
             auth_manager,
@@ -295,6 +315,10 @@ impl StaticModelsManager {
 }
 
 impl ModelsManager for OpenAiModelsManager {
+    fn rebind_auth_identity(&self, account_id: Option<String>) -> ModelsManagerFuture<'_, bool> {
+        Box::pin(OpenAiModelsManager::rebind_auth_identity(self, account_id))
+    }
+
     fn raw_model_catalog(
         &self,
         refresh_strategy: RefreshStrategy,
@@ -308,11 +332,11 @@ impl ModelsManager for OpenAiModelsManager {
     }
 
     fn get_remote_models(&self) -> ModelsManagerFuture<'_, Vec<ModelInfo>> {
-        Box::pin(async move { self.remote_models.read().await.clone() })
+        Box::pin(async move { self.catalog_state.read().await.remote_models.clone() })
     }
 
     fn try_get_remote_models(&self) -> Result<Vec<ModelInfo>, TryLockError> {
-        Ok(self.remote_models.try_read()?.clone())
+        Ok(self.catalog_state.try_read()?.remote_models.clone())
     }
 
     fn auth_manager(&self) -> Option<&AuthManager> {
@@ -337,6 +361,25 @@ impl ModelsManager for OpenAiModelsManager {
 }
 
 impl OpenAiModelsManager {
+    async fn rebind_auth_identity(&self, account_id: Option<String>) -> bool {
+        let bundled_models = load_remote_models_from_file().unwrap_or_default();
+        let mut state = self.catalog_state.write().await;
+        if state.auth_identity == account_id {
+            return false;
+        }
+
+        state.auth_identity = account_id;
+        state.generation = state.generation.wrapping_add(1);
+        state.remote_models = bundled_models;
+        state.etag = None;
+
+        // The built-in disk cache predates account partitioning. Once a caller binds an exact
+        // account identity, never read or renew that shared file in this process. A subsequent
+        // online refresh repopulates only the generation-tagged in-memory catalog.
+        state.disk_cache_allowed = false;
+        true
+    }
+
     async fn raw_model_catalog(
         &self,
         refresh_strategy: RefreshStrategy,
@@ -354,14 +397,17 @@ impl OpenAiModelsManager {
     }
 
     async fn refresh_if_new_etag(&self, etag: String, http_client_factory: HttpClientFactory) {
-        let current_etag = self.get_etag().await;
-        if current_etag.clone().is_some() && current_etag.as_deref() == Some(etag.as_str()) {
-            if let Some(cache) = self.cache.as_ref()
-                && let Err(err) = cache.refresh_ttl(&crate::client_version_to_whole()).await
-            {
-                error!("failed to renew cache TTL: {err}");
+        {
+            let state = self.catalog_state.read().await;
+            if state.etag.is_some() && state.etag.as_deref() == Some(etag.as_str()) {
+                if state.disk_cache_allowed
+                    && let Some(cache) = self.cache.as_ref()
+                    && let Err(err) = cache.refresh_ttl(&crate::client_version_to_whole()).await
+                {
+                    error!("failed to renew cache TTL: {err}");
+                }
+                return;
             }
-            return;
         }
         if let Err(err) = self
             .refresh_available_models(RefreshStrategy::Online, &http_client_factory)
@@ -377,50 +423,73 @@ impl OpenAiModelsManager {
         refresh_strategy: RefreshStrategy,
         http_client_factory: &HttpClientFactory,
     ) -> CoreResult<()> {
+        let generation = self.current_generation().await;
         if !self.should_refresh_models().await {
             if matches!(
                 refresh_strategy,
                 RefreshStrategy::Offline | RefreshStrategy::OnlineIfUncached
             ) {
-                self.try_load_cache().await;
+                self.try_load_cache(generation).await;
             }
+            return Ok(());
+        }
+
+        if !self.generation_is_current(generation).await {
             return Ok(());
         }
 
         match refresh_strategy {
             RefreshStrategy::Offline => {
                 // Only try to load from cache, never fetch
-                self.try_load_cache().await;
+                self.try_load_cache(generation).await;
                 Ok(())
             }
             RefreshStrategy::OnlineIfUncached => {
                 // Try cache first, fall back to online if unavailable
-                if self.try_load_cache().await {
+                if self.try_load_cache(generation).await {
                     info!("models cache: using cached models for OnlineIfUncached");
                     return Ok(());
                 }
+                if !self.generation_is_current(generation).await {
+                    return Ok(());
+                }
                 info!("models cache: cache miss, fetching remote models");
-                self.fetch_and_update_models(http_client_factory).await
+                self.fetch_and_update_models(generation, http_client_factory)
+                    .await
             }
             RefreshStrategy::Online => {
                 // Always fetch from network
-                self.fetch_and_update_models(http_client_factory).await
+                self.fetch_and_update_models(generation, http_client_factory)
+                    .await
             }
         }
     }
 
     async fn fetch_and_update_models(
         &self,
+        generation: u64,
         http_client_factory: &HttpClientFactory,
     ) -> CoreResult<()> {
+        if !self.generation_is_current(generation).await {
+            return Ok(());
+        }
         let client_version = crate::client_version_to_whole();
         let (models, etag) = self
             .endpoint_client
             .list_models(&client_version, http_client_factory.clone())
             .await?;
-        self.apply_remote_models(models.clone()).await;
-        *self.etag.write().await = etag.clone();
-        if let Some(cache) = self.cache.as_ref() {
+
+        let updated_models = self.merge_remote_models(models.clone());
+        let mut state = self.catalog_state.write().await;
+        if state.generation != generation {
+            info!("discarding model catalog fetched for a superseded auth identity");
+            return Ok(());
+        }
+        state.remote_models = updated_models;
+        state.etag = etag.clone();
+        if state.disk_cache_allowed
+            && let Some(cache) = self.cache.as_ref()
+        {
             let entry = ModelsCacheEntry {
                 fetched_at: Utc::now(),
                 etag,
@@ -431,6 +500,7 @@ impl OpenAiModelsManager {
                 error!("failed to write models cache: {err}");
             }
         }
+        drop(state);
         Ok(())
     }
 
@@ -438,12 +508,16 @@ impl OpenAiModelsManager {
         self.endpoint_client.uses_codex_backend().await || self.endpoint_client.has_command_auth()
     }
 
-    async fn get_etag(&self) -> Option<String> {
-        self.etag.read().await.clone()
+    async fn current_generation(&self) -> u64 {
+        self.catalog_state.read().await.generation
     }
 
-    /// Replace the cached remote models and rebuild the derived presets list.
-    async fn apply_remote_models(&self, models: Vec<ModelInfo>) {
+    async fn generation_is_current(&self, generation: u64) -> bool {
+        self.catalog_state.read().await.generation == generation
+    }
+
+    /// Merge remote models with the bundled catalog according to the current auth mode.
+    fn merge_remote_models(&self, models: Vec<ModelInfo>) -> Vec<ModelInfo> {
         // Use the remote models list as the source of truth if it contains at least one
         // non-hidden model and the user is using ChatGPT auth.
         let should_use_remote_models_only = !models.is_empty()
@@ -456,8 +530,7 @@ impl OpenAiModelsManager {
                     .is_some_and(AuthMode::has_chatgpt_account)
             });
         if should_use_remote_models_only {
-            *self.remote_models.write().await = models;
-            return;
+            return models;
         }
 
         let mut existing_models = load_remote_models_from_file().unwrap_or_default();
@@ -471,20 +544,24 @@ impl OpenAiModelsManager {
                 existing_models.push(model);
             }
         }
-        *self.remote_models.write().await = existing_models;
+        existing_models
     }
 
     /// Attempt to satisfy the refresh from the cache when it matches the provider and TTL.
-    async fn try_load_cache(&self) -> bool {
+    async fn try_load_cache(&self, generation: u64) -> bool {
         let Some(cache) = self.cache.as_ref() else {
             return false;
         };
+        {
+            let state = self.catalog_state.read().await;
+            if state.generation != generation || !state.disk_cache_allowed {
+                return false;
+            }
+        }
         let _timer =
             codex_otel::start_global_timer("codex.remote_models.load_cache.duration_ms", &[]);
         let client_version = crate::client_version_to_whole();
         info!(client_version, "models cache: evaluating cache eligibility");
-        // TODO(celia-oai): Include provider identity in cache eligibility so switching
-        // providers does not reuse a fresh models_cache.json entry from another provider.
         let cache_entry = match cache.load(&client_version).await {
             Ok(Some(cache_entry)) => cache_entry,
             Ok(None) => {
@@ -505,8 +582,14 @@ impl OpenAiModelsManager {
             return false;
         }
         let models = cache_entry.models.clone();
-        *self.etag.write().await = cache_entry.etag.clone();
-        self.apply_remote_models(models.clone()).await;
+        let updated_models = self.merge_remote_models(models.clone());
+        let mut state = self.catalog_state.write().await;
+        if state.generation != generation || !state.disk_cache_allowed {
+            info!("discarding model cache loaded for a superseded auth identity");
+            return false;
+        }
+        state.etag = cache_entry.etag.clone();
+        state.remote_models = updated_models;
         info!(
             models_count = models.len(),
             etag = ?cache_entry.etag,
@@ -517,6 +600,10 @@ impl OpenAiModelsManager {
 }
 
 impl ModelsManager for StaticModelsManager {
+    fn rebind_auth_identity(&self, _account_id: Option<String>) -> ModelsManagerFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
     fn get_default_model<'a>(
         &'a self,
         model: &'a Option<String>,

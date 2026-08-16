@@ -100,6 +100,9 @@ pub enum TryStartTurnIfIdleRejectionReason {
     /// Another turn or task is active, or the idle reservation was lost before
     /// the automatic turn could start.
     Busy,
+    /// Managed account selection or credential validation failed before the
+    /// turn started. The original input is returned unchanged for retry.
+    TurnAuthUnavailable,
 }
 
 /// Rejection returned when an extension asks to start automatic idle work but
@@ -235,6 +238,13 @@ impl CodexThread {
 
     pub async fn shutdown_and_wait(&self) -> CodexResult<()> {
         self.io.shutdown_and_wait().await
+    }
+
+    /// Cancels an account-broker admission that has not crossed the runnable
+    /// turn boundary. Used by transport teardown so a disconnected request
+    /// cannot later resurrect a turn.
+    pub async fn cancel_pending_turn_admission(&self) -> bool {
+        self.session.cancel_pending_turn_admission_and_wait().await
     }
 
     /// Wait until the underlying session loop has terminated.
@@ -436,6 +446,10 @@ impl CodexThread {
             collaboration_mode,
             personality,
         } = overrides;
+        let configured_model = collaboration_mode
+            .as_ref()
+            .map(|mode| mode.model().to_string())
+            .or_else(|| model.clone());
         let collaboration_mode = if let Some(collaboration_mode) = collaboration_mode {
             collaboration_mode
         } else {
@@ -455,6 +469,7 @@ impl CodexThread {
             active_permission_profile,
             windows_sandbox_level,
             collaboration_mode: Some(collaboration_mode),
+            configured_model,
             reasoning_summary: summary,
             service_tier,
             personality,

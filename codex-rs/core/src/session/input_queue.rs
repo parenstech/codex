@@ -1,9 +1,16 @@
 use crate::state::ActiveTurn;
 use crate::state::MailboxDeliveryPhase;
 use crate::state::TurnState;
+use crate::state::is_account_scoped_hosted_connector_reference;
+use crate::state::is_account_scoped_remote_handle;
+use crate::state::response_item_has_account_scoped_encrypted_artifact;
+use crate::state::response_item_has_account_scoped_remote_handle;
+use crate::state::response_item_uses_codex_apps;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::user_input::UserInput;
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -18,6 +25,51 @@ pub enum TurnInput {
     },
     ResponseItem(ResponseItem),
     InterAgentCommunication(InterAgentCommunication),
+    /// An idle-turn context update that remains uncommitted until broker
+    /// admission succeeds and the turn is about to start.
+    AdditionalContext(BTreeMap<String, AdditionalContextEntry>),
+}
+
+impl TurnInput {
+    pub(crate) fn has_account_scoped_remote_handles(&self) -> bool {
+        match self {
+            Self::UserInput { content, .. } => content.iter().any(|input| match input {
+                UserInput::Text {
+                    text,
+                    text_elements,
+                } => {
+                    is_account_scoped_remote_handle(text)
+                        || text_elements.iter().any(|element| {
+                            element
+                                .placeholder(text)
+                                .is_some_and(is_account_scoped_remote_handle)
+                        })
+                }
+                UserInput::Image { image_url, .. } => is_account_scoped_remote_handle(image_url),
+                UserInput::Audio { audio_url } => is_account_scoped_remote_handle(audio_url),
+                UserInput::Mention { path, .. } => {
+                    is_account_scoped_remote_handle(path)
+                        || is_account_scoped_hosted_connector_reference(path)
+                }
+                UserInput::LocalImage { .. }
+                | UserInput::LocalAudio { .. }
+                | UserInput::Skill { .. } => false,
+                _ => false,
+            }),
+            Self::ResponseItem(item) => {
+                response_item_has_account_scoped_remote_handle(item)
+                    || response_item_has_account_scoped_encrypted_artifact(item)
+                    || response_item_uses_codex_apps(item)
+            }
+            Self::InterAgentCommunication(communication) => {
+                is_account_scoped_remote_handle(&communication.content)
+                    || communication.encrypted_content.is_some()
+            }
+            Self::AdditionalContext(context) => context
+                .values()
+                .any(|entry| is_account_scoped_remote_handle(&entry.value)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -256,6 +308,34 @@ impl InputQueue {
         }
     }
 
+    /// Commits mailbox input to a turn whose `RunningTask` and durable
+    /// `TurnStarted` event have already been installed while the caller holds
+    /// the active-turn lock. Existing turn-local pending input stays in place,
+    /// so no destructive queue operation occurs during managed admission.
+    pub(crate) async fn commit_mailbox_input_for_started_turn(
+        &self,
+        active_turn: &mut ActiveTurn,
+    ) -> Option<String> {
+        debug_assert!(active_turn.task.is_some());
+        let accepts_mailbox_delivery = active_turn
+            .turn_state
+            .lock()
+            .await
+            .accepts_mailbox_delivery_for_current_turn();
+        if !accepts_mailbox_delivery {
+            return None;
+        }
+        let (mailbox_items, parent_turn_id) = self.drain_mailbox_input_items().await;
+        active_turn
+            .turn_state
+            .lock()
+            .await
+            .pending_input
+            .items
+            .extend(mailbox_items);
+        parent_turn_id
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state reads must remain atomic"
@@ -285,6 +365,16 @@ impl InputQueue {
 }
 
 impl TurnInputQueue {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub(crate) fn has_account_scoped_remote_handles(&self) -> bool {
+        self.items
+            .iter()
+            .any(TurnInput::has_account_scoped_remote_handles)
+    }
+
     fn has_user_input(&self) -> bool {
         self.items
             .iter()
@@ -297,6 +387,86 @@ mod tests {
     use super::*;
     use codex_protocol::AgentPath;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn turn_input_detects_account_scoped_text_media_and_hosted_mentions() {
+        let remote_inputs = TurnInput::UserInput {
+            content: vec![
+                UserInput::Text {
+                    text: "use sediment://file_account_a in this turn".to_string(),
+                    text_elements: Vec::new(),
+                },
+                UserInput::Image {
+                    image_url: "sediment://image_account_a".to_string(),
+                    detail: None,
+                },
+                UserInput::Audio {
+                    audio_url: "sediment://audio_account_a".to_string(),
+                },
+                UserInput::Mention {
+                    name: "Calendar".to_string(),
+                    path: "app://calendar_account_a".to_string(),
+                },
+            ],
+            client_id: None,
+        };
+
+        assert!(remote_inputs.has_account_scoped_remote_handles());
+
+        for input in [
+            UserInput::Text {
+                text: "use sediment://file_account_a in this turn".to_string(),
+                text_elements: Vec::new(),
+            },
+            UserInput::Image {
+                image_url: "sediment://image_account_a".to_string(),
+                detail: None,
+            },
+            UserInput::Audio {
+                audio_url: "sediment://audio_account_a".to_string(),
+            },
+            UserInput::Mention {
+                name: "Calendar".to_string(),
+                path: "app://calendar_account_a".to_string(),
+            },
+        ] {
+            let input = TurnInput::UserInput {
+                content: vec![input],
+                client_id: None,
+            };
+            assert!(input.has_account_scoped_remote_handles());
+        }
+    }
+
+    #[test]
+    fn turn_input_keeps_plain_and_local_inputs_portable() {
+        let portable = TurnInput::UserInput {
+            content: vec![
+                UserInput::Text {
+                    text: "ordinary text without a hosted handle".to_string(),
+                    text_elements: Vec::new(),
+                },
+                UserInput::LocalImage {
+                    path: "sediment://looks-remote-but-is-a-local-path".into(),
+                    detail: None,
+                },
+                UserInput::LocalAudio {
+                    path: "sediment://looks-remote-but-is-a-local-path".into(),
+                },
+                UserInput::Skill {
+                    name: "local skill".to_string(),
+                    path: "sediment://looks-remote-but-is-a-local-path".into(),
+                },
+                UserInput::Mention {
+                    name: "local plugin".to_string(),
+                    path: "plugin://local@personal".to_string(),
+                },
+            ],
+            client_id: None,
+        };
+
+        assert!(!portable.has_account_scoped_remote_handles());
+    }
 
     fn make_mail(
         author: AgentPath,

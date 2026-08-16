@@ -443,12 +443,12 @@ impl ExternalAgentSessionImporter {
             source: source.clone(),
             thread_source: None,
             originator: codex_login::default_client::originator().value,
-            base_instructions: BaseInstructions {
+            base_instructions: Some(BaseInstructions {
                 text: config
                     .base_instructions
                     .clone()
                     .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
-            },
+            }),
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: Some(MultiAgentVersion::V1),

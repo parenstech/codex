@@ -3,6 +3,7 @@
 // Prevent accidental direct writes to stdout/stderr in library code. All
 // user-visible output must go through the appropriate abstraction (e.g.,
 // the TUI or the tracing stack).
+#![recursion_limit = "256"]
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod apply_patch;
@@ -145,6 +146,7 @@ mod thread_rollout_truncation;
 pub use thread_rollout_truncation::truncate_rollout_after_turn_id;
 pub use thread_rollout_truncation::truncate_rollout_before_turn_id;
 mod tools;
+pub mod turn_auth;
 pub(crate) mod turn_diff_tracker;
 mod turn_metadata;
 mod turn_timing;

@@ -24,6 +24,7 @@
 //! fails, normal stream retry/fallback logic handles recovery on the same turn.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
@@ -159,6 +160,8 @@ const X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER: &str =
 const REALTIME_CALLS_ENDPOINT: &str = "/realtime/calls";
 const RESPONSES_ENDPOINT: &str = "/responses";
 const RESPONSES_COMPACT_ENDPOINT: &str = "/responses/compact";
+const AUTH_CHANGED_DURING_MODEL_CLIENT_SESSION: &str =
+    "authentication changed during the active model client session; start a new turn";
 // `/responses/compact` is unary, so the timeout covers the full response rather than one idle
 // period between stream events.
 const COMPACT_REQUEST_TIMEOUT_IDLE_MULTIPLIER: u32 = 4;
@@ -214,6 +217,7 @@ struct ModelClientState {
     disable_websockets: AtomicBool,
     agent_identity_session_fallback: AgentIdentitySessionFallback,
     cached_websocket_session: StdMutex<WebsocketSession>,
+    managed_request_history: StdMutex<ManagedRequestHistory>,
 }
 
 /// Resolved API client setup for a single request attempt.
@@ -225,6 +229,24 @@ struct CurrentClientSetup {
     api_provider: ApiProvider,
     api_auth: SharedAuthProvider,
     agent_identity_telemetry: Option<AgentIdentityTelemetry>,
+    auth_revision: Option<u64>,
+    auth_identity_revision: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct ManagedRequestHistory {
+    initialized: bool,
+    auth_identity_revision: Option<u64>,
+    account_id: Option<String>,
+    cross_account_history: bool,
+    /// Turn IDs first observed after the latest account boundary. Keep all of
+    /// them until the next boundary because request-specific prompt shaping can
+    /// temporarily omit an item that a later request includes again.
+    current_account_turn_ids: HashSet<String>,
+    /// A broker-confirmed target account. Matching at request time prevents an
+    /// ambiguous cancelled activation from scrubbing a request restored to the
+    /// previous account.
+    pending_account_id: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -255,6 +277,7 @@ pub struct ModelClient {
     agent_identity_policy: AgentIdentityAuthPolicy,
     prompt_cache_key_override: Option<String>,
     http_client_factory: HttpClientFactory,
+    managed_request_history_sanitization: bool,
 }
 
 /// A turn-scoped streaming session created from a [`ModelClient`].
@@ -273,6 +296,14 @@ pub struct ModelClient {
 pub struct ModelClientSession {
     client: ModelClient,
     websocket_session: WebsocketSession,
+    /// Identity associated with a request prewarm that may populate sticky turn state.
+    prewarm_auth_identity_revision: Option<u64>,
+    /// Account identity used by the first model-generating request in this turn.
+    ///
+    /// Prewarm does not bind the session. Once bound, a later auth identity change is a hard
+    /// boundary: continuing would risk replaying account-scoped response or turn state under a
+    /// different identity. Credential rotation within that identity remains valid.
+    request_auth_identity_revision: OnceLock<Option<u64>>,
     /// Turn state for sticky routing.
     ///
     /// This is an `OnceLock` that stores the turn state value received from the server
@@ -295,6 +326,8 @@ struct LastResponse {
 #[derive(Debug, Default)]
 struct WebsocketSession {
     connection: Option<ApiWebSocketConnection>,
+    auth_revision: Option<u64>,
+    auth_identity_revision: Option<u64>,
     last_request: Option<ResponsesApiRequest>,
     last_response_rx: Option<oneshot::Receiver<LastResponse>>,
     last_response_from_untraced_warmup: bool,
@@ -374,6 +407,76 @@ fn response_items_equal_ignoring_internal_metadata(
     previous == current
 }
 
+fn sanitize_cross_account_request_history(
+    input: &mut Vec<ResponseItem>,
+    current_account_turn_ids: &HashSet<String>,
+) {
+    input.retain_mut(|item| {
+        let current_account_item = item
+            .turn_id()
+            .is_some_and(|turn_id| current_account_turn_ids.contains(turn_id));
+        if current_account_item {
+            return true;
+        }
+
+        if matches!(
+            item,
+            ResponseItem::Reasoning {
+                encrypted_content: Some(_),
+                ..
+            }
+        ) {
+            return false;
+        }
+
+        item.set_id(/*new_id*/ None);
+        true
+    });
+}
+
+impl ManagedRequestHistory {
+    fn mark_account_change(&mut self, account_id: &str) {
+        self.pending_account_id = Some(account_id.to_string());
+    }
+
+    fn sanitize_request(
+        &mut self,
+        input: &mut Vec<ResponseItem>,
+        current_turn_id: Option<&str>,
+        auth_identity_revision: Option<u64>,
+        account_id: Option<&str>,
+    ) {
+        let observed_account_id = account_id.map(str::to_owned);
+        let account_changed = self.initialized
+            && self.account_id != observed_account_id
+            && (self.account_id.is_some() || observed_account_id.is_some());
+        let identity_revision_changed =
+            self.initialized && self.auth_identity_revision != auth_identity_revision;
+        let pending_account_change = self.pending_account_id.as_deref() == account_id;
+        let activate_cross_account_history =
+            pending_account_change || (identity_revision_changed && account_changed);
+
+        self.initialized = true;
+        self.auth_identity_revision = auth_identity_revision;
+        self.account_id = observed_account_id;
+
+        if activate_cross_account_history {
+            self.pending_account_id = None;
+            self.cross_account_history = true;
+            self.current_account_turn_ids.clear();
+        }
+        if !self.cross_account_history {
+            return;
+        }
+
+        if let Some(current_turn_id) = current_turn_id.filter(|turn_id| !turn_id.is_empty()) {
+            self.current_account_turn_ids
+                .insert(current_turn_id.to_string());
+        }
+        sanitize_cross_account_request_history(input, &self.current_account_turn_ids);
+    }
+}
+
 impl WebsocketSession {
     fn set_connection_reused(&self, connection_reused: bool) {
         *self
@@ -393,6 +496,12 @@ impl WebsocketSession {
 enum WebsocketStreamOutcome {
     Stream(ResponseStream),
     FallbackToHttp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthStateStatus {
+    Current,
+    CredentialsChanged,
 }
 
 /// Result of opening a WebRTC Realtime call.
@@ -465,10 +574,12 @@ impl ModelClient {
                 disable_websockets: AtomicBool::new(false),
                 agent_identity_session_fallback: AgentIdentitySessionFallback::default(),
                 cached_websocket_session: StdMutex::new(WebsocketSession::default()),
+                managed_request_history: StdMutex::new(ManagedRequestHistory::default()),
             }),
             agent_identity_policy,
             prompt_cache_key_override: None,
             http_client_factory,
+            managed_request_history_sanitization: crate::turn_auth::managed_turn_auth_configured(),
         }
     }
 
@@ -478,6 +589,22 @@ impl ModelClient {
     ) -> Self {
         self.prompt_cache_key_override = prompt_cache_key_override;
         self
+    }
+
+    pub(crate) fn with_managed_request_history_sanitization_for_tests(mut self) -> Self {
+        self.managed_request_history_sanitization = true;
+        self
+    }
+
+    pub(crate) fn mark_cross_account_request_history(&self, account_id: &str) {
+        if !self.managed_request_history_sanitization {
+            return;
+        }
+        self.state
+            .managed_request_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_account_change(account_id);
     }
 
     fn prompt_cache_key(&self, responses_metadata: &CodexResponsesMetadata) -> String {
@@ -494,12 +621,24 @@ impl ModelClient {
         ModelClientSession {
             client: self.clone(),
             websocket_session: self.take_cached_websocket_session(),
+            prewarm_auth_identity_revision: None,
+            request_auth_identity_revision: OnceLock::new(),
             turn_state: Arc::new(OnceLock::new()),
         }
     }
 
     pub(crate) fn auth_manager(&self) -> Option<Arc<AuthManager>> {
         self.state.provider.auth_manager()
+    }
+
+    fn current_auth_revision(&self) -> Option<u64> {
+        self.auth_manager()
+            .map(|manager| *manager.auth_change_receiver().borrow())
+    }
+
+    fn current_auth_identity_revision(&self) -> Option<u64> {
+        self.auth_manager()
+            .map(|manager| *manager.auth_identity_change_receiver().borrow())
     }
 
     fn take_cached_websocket_session(&self) -> WebsocketSession {
@@ -576,7 +715,7 @@ impl ModelClient {
             self.state.auth_env_telemetry.clone(),
         );
         let request = self.build_responses_request(
-            &client_setup.api_provider,
+            &client_setup,
             prompt,
             model_info,
             settings.effort,
@@ -837,7 +976,7 @@ impl ModelClient {
     #[allow(clippy::too_many_arguments)]
     fn build_responses_request(
         &self,
-        provider: &codex_api::Provider,
+        client_setup: &CurrentClientSetup,
         prompt: &Prompt,
         model_info: &ModelInfo,
         effort: Option<ReasoningEffortConfig>,
@@ -846,6 +985,23 @@ impl ModelClient {
         responses_metadata: &CodexResponsesMetadata,
     ) -> Result<ResponsesApiRequest> {
         let mut input = prompt.get_formatted_input_for_request(model_info.use_responses_lite);
+        if self.managed_request_history_sanitization {
+            let account_id = client_setup
+                .auth
+                .as_ref()
+                .and_then(CodexAuth::get_account_id);
+            self.state
+                .managed_request_history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sanitize_request(
+                    &mut input,
+                    responses_metadata.turn_id.as_deref(),
+                    client_setup.auth_identity_revision,
+                    account_id.as_deref(),
+                );
+        }
+        let provider = &client_setup.api_provider;
         let is_openai = self.state.provider.info().is_openai();
         if !is_openai {
             for item in &mut input {
@@ -961,23 +1117,51 @@ impl ModelClient {
     /// This centralizes setup used by both prewarm and normal request paths so they stay in
     /// lockstep when auth/provider resolution changes.
     async fn current_client_setup(&self) -> Result<CurrentClientSetup> {
-        let auth = self.state.provider.auth().await;
-        let api_provider = self.state.provider.api_provider().await?;
-        let resolved_auth = self
-            .state
-            .provider
-            .api_auth_for_scope(ProviderAuthScope {
-                agent_identity_policy: self.agent_identity_policy,
-                session_source: self.state.session_source.clone(),
-                agent_identity_session_fallback: self.state.agent_identity_session_fallback.clone(),
-            })
-            .await?;
-        Ok(CurrentClientSetup {
-            auth,
-            api_provider,
-            api_auth: resolved_auth.auth,
-            agent_identity_telemetry: resolved_auth.agent_identity_telemetry,
-        })
+        loop {
+            let revision_before = self.current_auth_revision();
+            let identity_revision_before = self.current_auth_identity_revision();
+            let setup_result: Result<_> = async {
+                let auth = self.state.provider.auth().await;
+                let api_provider = self.state.provider.api_provider().await?;
+                let resolved_auth = self
+                    .state
+                    .provider
+                    .api_auth_for_scope(ProviderAuthScope {
+                        agent_identity_policy: self.agent_identity_policy,
+                        session_source: self.state.session_source.clone(),
+                        agent_identity_session_fallback: self
+                            .state
+                            .agent_identity_session_fallback
+                            .clone(),
+                    })
+                    .await?;
+                Ok((auth, api_provider, resolved_auth))
+            }
+            .await;
+            let revision_after = self.current_auth_revision();
+            let identity_revision_after = self.current_auth_identity_revision();
+            if revision_before != revision_after
+                || identity_revision_before != identity_revision_after
+            {
+                trace!(
+                    ?revision_before,
+                    ?revision_after,
+                    ?identity_revision_before,
+                    ?identity_revision_after,
+                    "auth changed while resolving request setup; retrying"
+                );
+                continue;
+            }
+            let (auth, api_provider, resolved_auth) = setup_result?;
+            return Ok(CurrentClientSetup {
+                auth,
+                api_provider,
+                api_auth: resolved_auth.auth,
+                agent_identity_telemetry: resolved_auth.agent_identity_telemetry,
+                auth_revision: revision_after,
+                auth_identity_revision: identity_revision_after,
+            });
+        }
     }
 
     fn build_api_transport(
@@ -1138,11 +1322,69 @@ impl ModelClientSession {
 
     fn reset_websocket_session(&mut self) {
         self.websocket_session.connection = None;
+        self.websocket_session.auth_revision = None;
+        self.websocket_session.auth_identity_revision = None;
         self.websocket_session.last_request = None;
         self.websocket_session.last_response_rx = None;
         self.websocket_session.last_response_from_untraced_warmup = false;
         self.websocket_session
             .set_connection_reused(/*connection_reused*/ false);
+    }
+
+    fn auth_changed_error() -> ApiError {
+        ApiError::Stream(AUTH_CHANGED_DURING_MODEL_CLIENT_SESSION.to_string())
+    }
+
+    fn ensure_request_auth_identity_revision(
+        &self,
+        auth_identity_revision: Option<u64>,
+        bind_if_unset: bool,
+    ) -> std::result::Result<(), ApiError> {
+        match self.request_auth_identity_revision.get() {
+            Some(bound_revision) if *bound_revision != auth_identity_revision => {
+                Err(Self::auth_changed_error())
+            }
+            Some(_) => Ok(()),
+            None if bind_if_unset => match self
+                .request_auth_identity_revision
+                .set(auth_identity_revision)
+            {
+                Ok(()) => Ok(()),
+                Err(_)
+                    if self.request_auth_identity_revision.get()
+                        == Some(&auth_identity_revision) =>
+                {
+                    Ok(())
+                }
+                Err(_) => Err(Self::auth_changed_error()),
+            },
+            None => Ok(()),
+        }
+    }
+
+    fn auth_state_status(
+        &self,
+        auth_revision: Option<u64>,
+        auth_identity_revision: Option<u64>,
+    ) -> std::result::Result<AuthStateStatus, ApiError> {
+        if self.client.current_auth_identity_revision() != auth_identity_revision {
+            Err(Self::auth_changed_error())
+        } else if self.client.current_auth_revision() != auth_revision {
+            Ok(AuthStateStatus::CredentialsChanged)
+        } else {
+            Ok(AuthStateStatus::Current)
+        }
+    }
+
+    fn discard_unbound_prewarm_for_identity(&mut self, auth_identity_revision: Option<u64>) {
+        if self.request_auth_identity_revision.get().is_none()
+            && self.prewarm_auth_identity_revision.is_some()
+            && self.prewarm_auth_identity_revision != auth_identity_revision
+        {
+            self.reset_websocket_session();
+            self.turn_state = Arc::new(OnceLock::new());
+            self.prewarm_auth_identity_revision = None;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1274,36 +1516,61 @@ impl ModelClientSession {
         if !self.client.responses_websocket_enabled() {
             return Ok(());
         }
-        if self.websocket_session.connection.is_some() {
+        loop {
+            let current_auth_revision = self.client.current_auth_revision();
+            let current_auth_identity_revision = self.client.current_auth_identity_revision();
+            if self.websocket_session.connection.is_some()
+                && self.websocket_session.auth_revision == current_auth_revision
+                && self.websocket_session.auth_identity_revision == current_auth_identity_revision
+            {
+                return Ok(());
+            }
+            if self.websocket_session.connection.is_some() {
+                self.reset_websocket_session();
+            }
+
+            let client_setup = self.client.current_client_setup().await.map_err(|err| {
+                ApiError::Stream(format!(
+                    "failed to build websocket prewarm client setup: {err}"
+                ))
+            })?;
+            let auth_context = AuthRequestTelemetryContext::new(
+                client_setup.auth.as_ref().map(CodexAuth::auth_mode),
+                client_setup.api_auth.as_ref(),
+                client_setup.agent_identity_telemetry.clone(),
+                PendingUnauthorizedRetry::default(),
+            );
+            let auth_revision = client_setup.auth_revision;
+            let auth_identity_revision = client_setup.auth_identity_revision;
+            let connection = self
+                .client
+                .connect_websocket(
+                    session_telemetry,
+                    client_setup.api_provider,
+                    client_setup.api_auth,
+                    responses_metadata,
+                    auth_context,
+                    RequestRouteTelemetry::for_endpoint(RESPONSES_ENDPOINT),
+                )
+                .await?;
+            match self.auth_state_status(auth_revision, auth_identity_revision) {
+                Ok(AuthStateStatus::Current) => {}
+                Ok(AuthStateStatus::CredentialsChanged) => {
+                    self.reset_websocket_session();
+                    continue;
+                }
+                Err(err) => {
+                    self.reset_websocket_session();
+                    return Err(err);
+                }
+            }
+            self.websocket_session.connection = Some(connection);
+            self.websocket_session.auth_revision = auth_revision;
+            self.websocket_session.auth_identity_revision = auth_identity_revision;
+            self.websocket_session
+                .set_connection_reused(/*connection_reused*/ false);
             return Ok(());
         }
-
-        let client_setup = self.client.current_client_setup().await.map_err(|err| {
-            ApiError::Stream(format!(
-                "failed to build websocket prewarm client setup: {err}"
-            ))
-        })?;
-        let auth_context = AuthRequestTelemetryContext::new(
-            client_setup.auth.as_ref().map(CodexAuth::auth_mode),
-            client_setup.api_auth.as_ref(),
-            client_setup.agent_identity_telemetry.clone(),
-            PendingUnauthorizedRetry::default(),
-        );
-        let connection = self
-            .client
-            .connect_websocket(
-                session_telemetry,
-                client_setup.api_provider,
-                client_setup.api_auth,
-                responses_metadata,
-                auth_context,
-                RequestRouteTelemetry::for_endpoint(RESPONSES_ENDPOINT),
-            )
-            .await?;
-        self.websocket_session.connection = Some(connection);
-        self.websocket_session
-            .set_connection_reused(/*connection_reused*/ false);
-        Ok(())
     }
     /// Returns a websocket connection for this turn.
     #[instrument(
@@ -1321,7 +1588,7 @@ impl ModelClientSession {
     async fn websocket_connection(
         &mut self,
         params: WebsocketConnectParams<'_>,
-    ) -> std::result::Result<&ApiWebSocketConnection, ApiError> {
+    ) -> std::result::Result<Option<&ApiWebSocketConnection>, ApiError> {
         let WebsocketConnectParams {
             session_telemetry,
             api_provider,
@@ -1329,16 +1596,30 @@ impl ModelClientSession {
             responses_metadata,
             auth_context,
             request_route_telemetry,
+            auth_revision,
+            auth_identity_revision,
         } = params;
-        let needs_new = match self.websocket_session.connection.as_ref() {
-            Some(conn) => conn.is_closed().await,
-            None => true,
-        };
+        match self.auth_state_status(auth_revision, auth_identity_revision) {
+            Ok(AuthStateStatus::Current) => {}
+            Ok(AuthStateStatus::CredentialsChanged) => {
+                self.reset_websocket_session();
+                return Ok(None);
+            }
+            Err(err) => {
+                self.reset_websocket_session();
+                return Err(err);
+            }
+        }
+        let auth_changed = self.websocket_session.auth_revision != auth_revision
+            || self.websocket_session.auth_identity_revision != auth_identity_revision;
+        let needs_new = auth_changed
+            || match self.websocket_session.connection.as_ref() {
+                Some(conn) => conn.is_closed().await,
+                None => true,
+            };
 
         if needs_new {
-            self.websocket_session.last_request = None;
-            self.websocket_session.last_response_rx = None;
-            self.websocket_session.last_response_from_untraced_warmup = false;
+            self.reset_websocket_session();
             let new_conn = match self
                 .client
                 .connect_websocket(
@@ -1359,7 +1640,20 @@ impl ModelClientSession {
                     return Err(err);
                 }
             };
+            match self.auth_state_status(auth_revision, auth_identity_revision) {
+                Ok(AuthStateStatus::Current) => {}
+                Ok(AuthStateStatus::CredentialsChanged) => {
+                    self.reset_websocket_session();
+                    return Ok(None);
+                }
+                Err(err) => {
+                    self.reset_websocket_session();
+                    return Err(err);
+                }
+            }
             self.websocket_session.connection = Some(new_conn);
+            self.websocket_session.auth_revision = auth_revision;
+            self.websocket_session.auth_identity_revision = auth_identity_revision;
             self.websocket_session
                 .set_connection_reused(/*connection_reused*/ false);
         } else {
@@ -1370,9 +1664,8 @@ impl ModelClientSession {
         self.websocket_session
             .connection
             .as_ref()
-            .ok_or(ApiError::Stream(
-                "websocket connection is unavailable".to_string(),
-            ))
+            .map(Some)
+            .ok_or_else(|| ApiError::Stream("websocket connection is unavailable".to_string()))
     }
 
     fn responses_request_compression(&self, auth: Option<&CodexAuth>) -> Compression {
@@ -1404,7 +1697,7 @@ impl ModelClientSession {
         )
     )]
     async fn stream_responses_api(
-        &self,
+        &mut self,
         prompt: &Prompt,
         model_info: &ModelInfo,
         session_telemetry: &SessionTelemetry,
@@ -1421,6 +1714,12 @@ impl ModelClientSession {
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
             let client_setup = self.client.current_client_setup().await?;
+            self.ensure_request_auth_identity_revision(
+                client_setup.auth_identity_revision,
+                /*bind_if_unset*/ false,
+            )
+            .map_err(|err| self.client.state.provider.map_api_error(err))?;
+            self.discard_unbound_prewarm_for_identity(client_setup.auth_identity_revision);
             let transport = self
                 .client
                 .build_api_transport(&client_setup.api_provider, RESPONSES_ENDPOINT)?;
@@ -1446,7 +1745,7 @@ impl ModelClientSession {
                 .await;
 
             let mut request = self.client.build_responses_request(
-                &client_setup.api_provider,
+                &client_setup,
                 prompt,
                 model_info,
                 effort.clone(),
@@ -1456,17 +1755,30 @@ impl ModelClientSession {
             )?;
             self.client
                 .prepare_response_items_for_request(&mut request.input);
-            let request_session_telemetry =
-                session_telemetry_for_request(session_telemetry, &request);
-            let inference_trace_attempt = inference_trace.start_attempt();
-            inference_trace_attempt.add_request_headers(&mut options.extra_headers);
-            inference_trace_attempt.record_started(&request);
             let client = ApiResponsesClient::new(
                 transport,
                 client_setup.api_provider,
                 client_setup.api_auth,
             )
             .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
+            match self.auth_state_status(
+                client_setup.auth_revision,
+                client_setup.auth_identity_revision,
+            ) {
+                Ok(AuthStateStatus::Current) => {}
+                Ok(AuthStateStatus::CredentialsChanged) => continue,
+                Err(err) => return Err(self.client.state.provider.map_api_error(err)),
+            }
+            self.ensure_request_auth_identity_revision(
+                client_setup.auth_identity_revision,
+                /*bind_if_unset*/ true,
+            )
+            .map_err(|err| self.client.state.provider.map_api_error(err))?;
+            let request_session_telemetry =
+                session_telemetry_for_request(session_telemetry, &request);
+            let inference_trace_attempt = inference_trace.start_attempt();
+            inference_trace_attempt.add_request_headers(&mut options.extra_headers);
+            inference_trace_attempt.record_started(&request);
             let stream_result = client.stream_request(request, options).await;
 
             match stream_result {
@@ -1551,6 +1863,14 @@ impl ModelClientSession {
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
             let client_setup = self.client.current_client_setup().await?;
+            if !warmup {
+                self.ensure_request_auth_identity_revision(
+                    client_setup.auth_identity_revision,
+                    /*bind_if_unset*/ false,
+                )
+                .map_err(|err| self.client.state.provider.map_api_error(err))?;
+                self.discard_unbound_prewarm_for_identity(client_setup.auth_identity_revision);
+            }
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -1558,7 +1878,7 @@ impl ModelClientSession {
                 pending_retry,
             );
             let mut request = self.client.build_responses_request(
-                &client_setup.api_provider,
+                &client_setup,
                 prompt,
                 model_info,
                 effort.clone(),
@@ -1588,10 +1908,13 @@ impl ModelClientSession {
                     request_route_telemetry: RequestRouteTelemetry::for_endpoint(
                         RESPONSES_ENDPOINT,
                     ),
+                    auth_revision: client_setup.auth_revision,
+                    auth_identity_revision: client_setup.auth_identity_revision,
                 })
                 .await
             {
-                Ok(_) => {}
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
                 Err(ApiError::Transport(TransportError::Http { status, .. }))
                     if status == StatusCode::UPGRADE_REQUIRED =>
                 {
@@ -1614,6 +1937,25 @@ impl ModelClientSession {
                 Err(err) => return Err(self.client.state.provider.map_api_error(err)),
             }
 
+            if !warmup {
+                match self.auth_state_status(
+                    client_setup.auth_revision,
+                    client_setup.auth_identity_revision,
+                ) {
+                    Ok(AuthStateStatus::Current) => {}
+                    Ok(AuthStateStatus::CredentialsChanged) => {
+                        self.reset_websocket_session();
+                        continue;
+                    }
+                    Err(err) => return Err(self.client.state.provider.map_api_error(err)),
+                }
+                self.ensure_request_auth_identity_revision(
+                    client_setup.auth_identity_revision,
+                    /*bind_if_unset*/ true,
+                )
+                .map_err(|err| self.client.state.provider.map_api_error(err))?;
+            }
+
             let (incremental_request, previous_response_id_from_untraced_warmup) =
                 self.prepare_websocket_request(&request);
             let inference_trace_attempt = if warmup {
@@ -1623,12 +1965,6 @@ impl ModelClientSession {
             } else {
                 inference_trace.start_attempt()
             };
-            if previous_response_id_from_untraced_warmup {
-                // The transport can reuse an untraced warmup response id and omit the
-                // already-sent input, but rollout replay needs the logical model-visible
-                // request rather than the compressed websocket delta.
-                inference_trace_attempt.record_started(&request);
-            }
 
             let (previous_response_id, mut incremental_items) = match incremental_request {
                 Some((response_id, items)) => (Some(response_id), Some(items)),
@@ -1660,10 +1996,29 @@ impl ModelClientSession {
             };
             let mut ws_request = ResponsesWsRequest::ResponseCreate(ws_payload);
             stamp_ws_stream_request_start_ms(&mut ws_request);
-            if !previous_response_id_from_untraced_warmup {
+
+            match self.auth_state_status(
+                client_setup.auth_revision,
+                client_setup.auth_identity_revision,
+            ) {
+                Ok(AuthStateStatus::Current) => {}
+                Ok(AuthStateStatus::CredentialsChanged) => {
+                    self.reset_websocket_session();
+                    continue;
+                }
+                Err(err) => {
+                    self.reset_websocket_session();
+                    return Err(self.client.state.provider.map_api_error(err));
+                }
+            }
+            if previous_response_id_from_untraced_warmup {
+                // The transport can reuse an untraced warmup response id and omit the
+                // already-sent input, but rollout replay needs the logical model-visible
+                // request rather than the compressed websocket delta.
+                inference_trace_attempt.record_started(&request);
+            } else {
                 inference_trace_attempt.record_started(&ws_request);
             }
-
             let websocket_connection =
                 self.websocket_session.connection.as_ref().ok_or_else(|| {
                     self.client.state.provider.map_api_error(ApiError::Stream(
@@ -1677,6 +2032,9 @@ impl ModelClientSession {
                     Some(Arc::clone(&self.turn_state)),
                 )
                 .await;
+            if warmup {
+                self.prewarm_auth_identity_revision = client_setup.auth_identity_revision;
+            }
             if let Some(original_item_ids) = original_item_ids {
                 for (item, original_item_id) in request.input.iter_mut().zip(original_item_ids) {
                     item.set_id(original_item_id);
@@ -1754,6 +2112,14 @@ impl ModelClientSession {
         if !self.client.responses_websocket_enabled() {
             return Ok(());
         }
+        let auth_revision = self.client.current_auth_revision();
+        let auth_identity_revision = self.client.current_auth_identity_revision();
+        if self.websocket_session.auth_revision != auth_revision
+            || self.websocket_session.auth_identity_revision != auth_identity_revision
+        {
+            self.reset_websocket_session();
+        }
+        self.discard_unbound_prewarm_for_identity(auth_identity_revision);
         if self.websocket_session.last_request.is_some() {
             return Ok(());
         }
@@ -2174,6 +2540,8 @@ struct WebsocketConnectParams<'a> {
     responses_metadata: &'a CodexResponsesMetadata,
     auth_context: AuthRequestTelemetryContext,
     request_route_telemetry: RequestRouteTelemetry,
+    auth_revision: Option<u64>,
+    auth_identity_revision: Option<u64>,
 }
 
 async fn handle_unauthorized(

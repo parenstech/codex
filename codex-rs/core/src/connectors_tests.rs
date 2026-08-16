@@ -259,6 +259,51 @@ async fn refresh_accessible_connectors_cache_from_mcp_tools_writes_latest_instal
     );
 }
 
+#[tokio::test]
+async fn cached_connector_lookup_uses_explicit_live_account_identity() {
+    let codex_home = tempdir().expect("tempdir should succeed");
+    let mut config = ConfigBuilder::default()
+        .codex_home(codex_home.path().to_path_buf())
+        .build()
+        .await
+        .expect("config should load");
+    let _ = config.features.set_enabled(Feature::Apps, /*enabled*/ true);
+    let account_a =
+        CodexAuth::from_external_chatgpt_tokens("e30.e30.c2ln", "account-a", Some("plus"))
+            .expect("account A auth");
+    let account_b =
+        CodexAuth::from_external_chatgpt_tokens("e30.e30.c2ln", "account-b", Some("plus"))
+            .expect("account B auth");
+    let account_a_tools = vec![codex_app_tool(
+        "calendar_list_events",
+        "calendar-a",
+        Some("Account A Calendar"),
+        &[],
+    )];
+
+    let (account_a_cached, account_b_cached) = with_accessible_connectors_cache_cleared(|| {
+        refresh_accessible_connectors_cache_from_mcp_tools(
+            &config,
+            Some(&account_a),
+            &account_a_tools,
+        );
+        (
+            list_cached_accessible_connectors_from_mcp_tools_with_auth(&config, Some(&account_a)),
+            list_cached_accessible_connectors_from_mcp_tools_with_auth(&config, Some(&account_b)),
+        )
+    });
+
+    assert_eq!(
+        account_a_cached
+            .expect("account A cache")
+            .into_iter()
+            .map(|connector| connector.id)
+            .collect::<Vec<_>>(),
+        vec!["calendar-a".to_string()]
+    );
+    assert_eq!(account_b_cached, None);
+}
+
 #[test]
 fn accessible_connectors_from_mcp_tools_preserves_description() {
     let mcp_tools = vec![ToolInfo {

@@ -46,14 +46,16 @@ impl SessionTask for RegularTask {
         // Regular turns emit `TurnStarted` inline so first-turn lifecycle does
         // not wait on startup prewarm resolution.
         let prewarmed_client_session = async {
-            let event = EventMsg::TurnStarted(TurnStartedEvent {
-                turn_id: ctx.sub_id.clone(),
-                trace_id: ctx.trace_id.clone(),
-                started_at: ctx.turn_timing_state.started_at_unix_secs().await,
-                model_context_window: ctx.model_context_window(),
-                collaboration_mode_kind: ctx.mode,
-            });
-            sess.send_event(ctx.as_ref(), event).await;
+            if ctx.turn_metadata_state.claim_turn_started_emission() {
+                let event = EventMsg::TurnStarted(TurnStartedEvent {
+                    turn_id: ctx.sub_id.clone(),
+                    trace_id: ctx.trace_id.clone(),
+                    started_at: ctx.turn_timing_state.started_at_unix_secs().await,
+                    model_context_window: ctx.model_context_window(),
+                    collaboration_mode_kind: ctx.mode,
+                });
+                sess.send_event(ctx.as_ref(), event).await;
+            }
             sess.set_server_reasoning_included(/*included*/ false).await;
             sess.consume_startup_prewarm_for_regular_turn(&cancellation_token)
                 .await

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use codex_core::ModelClient;
 use codex_core::Prompt;
 use codex_core::ResponseEvent;
+use codex_git_utils::canonicalize_git_remote_url;
 use codex_login::CodexAuth;
 use codex_login::auth::AgentIdentityAuthPolicy;
 use codex_model_provider_info::ModelProviderInfo;
@@ -25,14 +26,6 @@ use futures::StreamExt;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
 use wiremock::matchers::header;
-
-fn normalize_git_remote_url(url: &str) -> String {
-    let normalized = url.trim().trim_end_matches('/');
-    normalized
-        .strip_suffix(".git")
-        .unwrap_or(normalized)
-        .to_string()
-}
 
 const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
 fn test_turn_responses_metadata(
@@ -653,8 +646,8 @@ async fn responses_stream_includes_turn_metadata_header_for_git_workspace_e2e() 
         .and_then(serde_json::Value::as_str)
     {
         assert_eq!(
-            normalize_git_remote_url(actual_origin),
-            normalize_git_remote_url(&expected_origin)
+            canonicalize_git_remote_url(actual_origin),
+            canonicalize_git_remote_url(&expected_origin)
         );
     }
     assert_eq!(

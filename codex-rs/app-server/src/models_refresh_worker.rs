@@ -12,10 +12,17 @@ const MODELS_REFRESH_INTERVAL: Duration = Duration::from_secs(3 * 60);
 #[derive(Debug)]
 pub(crate) struct ModelsRefreshWorker {
     shutdown: CancellationToken,
-    _task: JoinHandle<()>,
+    _task: Option<JoinHandle<()>>,
 }
 
 impl ModelsRefreshWorker {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            shutdown: CancellationToken::new(),
+            _task: None,
+        }
+    }
+
     pub(crate) fn shutdown(&self) {
         self.shutdown.cancel();
     }
@@ -32,6 +39,18 @@ pub(crate) fn spawn(
     http_client_factory: HttpClientFactory,
 ) -> ModelsRefreshWorker {
     spawn_with_interval(models_manager, http_client_factory, MODELS_REFRESH_INTERVAL)
+}
+
+pub(crate) fn spawn_if_enabled(
+    models_manager: &SharedModelsManager,
+    http_client_factory: HttpClientFactory,
+    enabled: bool,
+) -> ModelsRefreshWorker {
+    if enabled {
+        spawn(models_manager, http_client_factory)
+    } else {
+        ModelsRefreshWorker::disabled()
+    }
 }
 
 fn spawn_with_interval(
@@ -63,7 +82,7 @@ fn spawn_with_interval(
     });
     ModelsRefreshWorker {
         shutdown,
-        _task: task,
+        _task: Some(task),
     }
 }
 

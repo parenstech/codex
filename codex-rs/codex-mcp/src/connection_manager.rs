@@ -363,21 +363,22 @@ impl McpConnectionSet {
                 }
             }
             let cancel_token = startup_cancellation_token.child_token();
-            let tool_catalog_cache_context = if server_name == CODEX_APPS_MCP_SERVER_NAME {
-                None
-            } else if let Ok(environment) = resolved_environment.as_ref() {
-                tool_catalog_cache.context(
-                    &server_name,
-                    &configured_config,
-                    &runtime_context,
-                    environment.as_ref(),
-                    &client_elicitation_capability,
-                    &client_mcp_extensions,
-                )
-            } else {
-                None
-            };
             let has_runtime_auth = runtime_auth_provider.is_some();
+            let tool_catalog_cache_context =
+                if server_name == CODEX_APPS_MCP_SERVER_NAME || has_runtime_auth {
+                    None
+                } else if let Ok(environment) = resolved_environment.as_ref() {
+                    tool_catalog_cache.context(
+                        &server_name,
+                        &configured_config,
+                        &runtime_context,
+                        environment.as_ref(),
+                        &client_elicitation_capability,
+                        &client_mcp_extensions,
+                    )
+                } else {
+                    None
+                };
             let async_managed_client = AsyncManagedClient::new(
                 server_name.clone(),
                 startup_submit_id.clone(),

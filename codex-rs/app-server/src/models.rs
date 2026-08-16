@@ -24,6 +24,26 @@ pub async fn supported_models(
         .collect()
 }
 
+/// Returns only the catalog compiled into this binary. This path never reads
+/// the shared model cache, consults AuthManager, or opens the models endpoint,
+/// so App Server can answer picker bootstrap requests before managed turn
+/// admission selects an account.
+pub fn supported_bundled_models(include_hidden: bool) -> Vec<Model> {
+    let Ok(response) = codex_models_manager::bundled_models_response() else {
+        return Vec::new();
+    };
+    let mut models = response.models;
+    models.sort_by_key(|model| model.priority);
+    let presets = models.into_iter().map(ModelPreset::from).collect();
+    let mut presets = ModelPreset::filter_by_auth(presets, /*chatgpt_mode*/ true);
+    ModelPreset::mark_default_by_picker_visibility(&mut presets);
+    presets
+        .into_iter()
+        .filter(|preset| include_hidden || preset.show_in_picker)
+        .map(model_from_preset)
+        .collect()
+}
+
 fn model_from_preset(preset: ModelPreset) -> Model {
     Model {
         id: preset.id.to_string(),
@@ -71,4 +91,40 @@ fn reasoning_efforts_from_preset(
             description: preset.description,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_from_preset;
+    use super::supported_bundled_models;
+    use codex_protocol::openai_models::ModelPreset;
+
+    #[test]
+    fn account_neutral_model_picker_uses_only_the_compiled_catalog() {
+        let visible = supported_bundled_models(/*include_hidden*/ false);
+        let with_hidden = supported_bundled_models(/*include_hidden*/ true);
+
+        assert!(!visible.is_empty());
+        assert!(with_hidden.len() >= visible.len());
+        assert_eq!(visible.iter().filter(|model| model.is_default).count(), 1);
+
+        let response = codex_models_manager::bundled_models_response().expect("bundled catalog");
+        let mut expected_presets = ModelPreset::filter_by_auth(
+            response.models.into_iter().map(ModelPreset::from).collect(),
+            /*chatgpt_mode*/ true,
+        );
+        ModelPreset::mark_default_by_picker_visibility(&mut expected_presets);
+        let expected_with_hidden = expected_presets
+            .iter()
+            .cloned()
+            .map(model_from_preset)
+            .collect::<Vec<_>>();
+        let expected_visible = expected_presets
+            .into_iter()
+            .filter(|preset| preset.show_in_picker)
+            .map(model_from_preset)
+            .collect::<Vec<_>>();
+        assert_eq!(with_hidden, expected_with_hidden);
+        assert_eq!(visible, expected_visible);
+    }
 }

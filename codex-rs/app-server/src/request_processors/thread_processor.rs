@@ -21,6 +21,16 @@ const CODEX_TUI_CLIENT_NAME: &str = "codex-tui";
 const THREAD_ROLLBACK_DEPRECATION_SUMMARY: &str =
     "thread/rollback is deprecated and will be removed soon";
 
+async fn cleanup_unowned_threads<F, Fut>(thread_ids: Vec<ThreadId>, mut cleanup: F)
+where
+    F: FnMut(ThreadId) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    for thread_id in thread_ids {
+        cleanup(thread_id).await;
+    }
+}
+
 struct ThreadListFilters {
     model_providers: Option<Vec<String>>,
     source_kinds: Option<Vec<ThreadSourceKind>>,
@@ -1109,17 +1119,19 @@ impl ThreadRequestProcessor {
         self.thread_state_manager.clear_all_listeners().await;
     }
 
-    pub(crate) async fn shutdown_threads(&self) {
+    pub(crate) async fn shutdown_threads(&self) -> bool {
         let report = self
             .thread_manager
             .shutdown_all_threads_bounded(Duration::from_secs(10))
             .await;
-        for thread_id in report.submit_failed {
+        let all_threads_stopped = report.submit_failed.is_empty() && report.timed_out.is_empty();
+        for thread_id in &report.submit_failed {
             warn!("failed to submit Shutdown to thread {thread_id}");
         }
-        for thread_id in report.timed_out {
+        for thread_id in &report.timed_out {
             warn!("timed out waiting for thread {thread_id} to shut down");
         }
+        all_threads_stopped
     }
 
     async fn request_trace_context(
@@ -3006,13 +3018,22 @@ impl ThreadRequestProcessor {
             .remove_connection(connection_id)
             .await;
 
-        for thread_id in thread_ids {
-            if self.thread_manager.get_thread(thread_id).await.is_err() {
-                // Reconcile stale app-server bookkeeping when the thread has already been
-                // removed from the core manager.
-                self.finalize_thread_teardown(thread_id).await;
+        cleanup_unowned_threads(thread_ids, |thread_id| async move {
+            match self.thread_manager.get_thread(thread_id).await {
+                Ok(thread) => {
+                    // No connection remains that can own an in-flight turn-start
+                    // request. Cancel a managed broker admission before it can
+                    // later publish TurnStarted/model traffic.
+                    thread.cancel_pending_turn_admission().await;
+                }
+                Err(_) => {
+                    // Reconcile stale app-server bookkeeping when the thread has already been
+                    // removed from the core manager.
+                    self.finalize_thread_teardown(thread_id).await;
+                }
             }
-        }
+        })
+        .await;
     }
 
     pub(crate) fn subscribe_running_assistant_turn_count(&self) -> watch::Receiver<usize> {

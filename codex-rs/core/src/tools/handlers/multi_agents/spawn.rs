@@ -87,7 +87,7 @@ async fn handle_spawn_agent(
         )
         .await;
     let mut config = build_agent_spawn_config(
-        &session.get_base_instructions().await,
+        &turn.base_instructions,
         turn.as_ref(),
         step_context.environments.primary(),
     )?;

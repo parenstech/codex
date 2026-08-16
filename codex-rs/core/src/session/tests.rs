@@ -2627,13 +2627,13 @@ async fn record_initial_history_seeds_token_info_from_rollout() {
 }
 
 #[tokio::test]
-async fn recompute_token_usage_uses_session_base_instructions() {
+async fn recompute_token_usage_uses_turn_base_instructions() {
     let (session, turn_context) = make_session_and_context().await;
 
-    let override_instructions = "SESSION_OVERRIDE_INSTRUCTIONS_ONLY".repeat(120);
+    let session_only_instructions = "SESSION_DEFAULT_INSTRUCTIONS_ONLY".repeat(120);
     {
         let mut state = session.state.lock().await;
-        state.session_configuration.base_instructions = override_instructions.clone();
+        state.session_configuration.base_instructions = session_only_instructions.clone();
     }
 
     let item = user_message("hello");
@@ -2642,16 +2642,15 @@ async fn recompute_token_usage_uses_session_base_instructions() {
         .await;
 
     let history = session.clone_history().await;
-    let session_base_instructions = BaseInstructions {
-        text: override_instructions,
-    };
     let expected_tokens = history
-        .estimate_token_count_with_base_instructions(&session_base_instructions)
-        .expect("estimate with session base instructions");
-    let model_estimated_tokens = history
         .estimate_token_count(&turn_context)
-        .expect("estimate with model instructions");
-    assert_ne!(expected_tokens, model_estimated_tokens);
+        .expect("estimate with turn base instructions");
+    let session_estimated_tokens = history
+        .estimate_token_count_with_base_instructions(&BaseInstructions {
+            text: session_only_instructions,
+        })
+        .expect("estimate with session default instructions");
+    assert_ne!(expected_tokens, session_estimated_tokens);
 
     session.recompute_token_usage(&turn_context).await;
 
@@ -4082,8 +4081,12 @@ async fn set_rate_limits_retains_previous_credits() {
     };
     let session_configuration = SessionConfiguration {
         provider: create_model_provider(config.model_provider.clone(), /*auth_manager*/ None),
+        settings_revision: 0,
+        configured_model: config.model.clone(),
+        allow_provider_model_fallback: false,
         collaboration_mode,
         model_reasoning_summary: config.model_reasoning_summary,
+        configured_service_tier: config.service_tier.clone(),
         developer_instructions: config.developer_instructions.clone(),
         service_tier: None,
         personality: config.personality,
@@ -4091,6 +4094,11 @@ async fn set_rate_limits_retains_previous_credits() {
             .base_instructions
             .clone()
             .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
+        base_instructions_source: if config.base_instructions.is_some() {
+            BaseInstructionsSource::Config
+        } else {
+            BaseInstructionsSource::Model
+        },
         compact_prompt: config.compact_prompt.clone(),
         approval_policy: config.permissions.approval_policy.clone(),
         approvals_reviewer: config.approvals_reviewer,
@@ -4191,8 +4199,12 @@ async fn set_rate_limits_updates_plan_type_when_present() {
     };
     let session_configuration = SessionConfiguration {
         provider: create_model_provider(config.model_provider.clone(), /*auth_manager*/ None),
+        settings_revision: 0,
+        configured_model: config.model.clone(),
+        allow_provider_model_fallback: false,
         collaboration_mode,
         model_reasoning_summary: config.model_reasoning_summary,
+        configured_service_tier: config.service_tier.clone(),
         developer_instructions: config.developer_instructions.clone(),
         service_tier: None,
         personality: config.personality,
@@ -4200,6 +4212,11 @@ async fn set_rate_limits_updates_plan_type_when_present() {
             .base_instructions
             .clone()
             .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
+        base_instructions_source: if config.base_instructions.is_some() {
+            BaseInstructionsSource::Config
+        } else {
+            BaseInstructionsSource::Model
+        },
         compact_prompt: config.compact_prompt.clone(),
         approval_policy: config.permissions.approval_policy.clone(),
         approvals_reviewer: config.approvals_reviewer,
@@ -4333,7 +4350,8 @@ async fn includes_timed_out_message() {
 async fn turn_context_with_model_updates_model_fields() {
     let (session, mut turn_context) = make_session_and_context().await;
     turn_context.reasoning_effort = Some(ReasoningEffortConfig::Minimal);
-    let updated = turn_context
+    turn_context.configured_reasoning_effort = Some(ReasoningEffortConfig::Minimal);
+    let mut updated = turn_context
         .with_model("gpt-5.4".to_string(), &session.services.models_manager)
         .await;
     let expected_model_info = session
@@ -4348,6 +4366,11 @@ async fn turn_context_with_model_updates_model_fields() {
     assert_eq!(updated.config.model.as_deref(), Some("gpt-5.4"));
     assert_eq!(updated.collaboration_mode().model(), "gpt-5.4");
     assert_eq!(updated.model_info, expected_model_info);
+    assert!(updated.model_is_task_override);
+    assert_eq!(
+        updated.base_instructions.text,
+        expected_model_info.get_model_instructions(updated.personality)
+    );
     assert_eq!(
         updated.reasoning_effort,
         Some(ReasoningEffortConfig::Medium)
@@ -4359,6 +4382,829 @@ async fn turn_context_with_model_updates_model_fields() {
     assert_eq!(
         updated.config.model_reasoning_effort,
         Some(ReasoningEffortConfig::Medium)
+    );
+
+    updated.base_instructions = BaseInstructions {
+        text: "persisted explicit or history instructions".to_string(),
+    };
+    updated.base_instructions_is_model_derived = false;
+    let invariant = updated
+        .with_model(
+            "gpt-5.3-codex".to_string(),
+            &session.services.models_manager,
+        )
+        .await;
+    assert_eq!(
+        invariant.base_instructions.text,
+        "persisted explicit or history instructions"
+    );
+
+    let mut previous_model = invariant.model_info.clone();
+    previous_model.slug = "previous-model".to_string();
+    previous_model.used_fallback_model_metadata = false;
+    previous_model.supported_reasoning_levels = vec![
+        codex_protocol::openai_models::ReasoningEffortPreset {
+            description: "low".to_string(),
+            effort: ReasoningEffortConfig::Low,
+        },
+        codex_protocol::openai_models::ReasoningEffortPreset {
+            description: "xhigh".to_string(),
+            effort: ReasoningEffortConfig::XHigh,
+        },
+    ];
+    let previous_models: SharedModelsManager =
+        Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+            /*auth_manager*/ None,
+            codex_protocol::openai_models::ModelsResponse {
+                models: vec![previous_model],
+            },
+        ));
+    updated.reasoning_effort = Some(ReasoningEffortConfig::Low);
+    updated.configured_reasoning_effort = Some(ReasoningEffortConfig::XHigh);
+    let previous = updated
+        .with_model("previous-model".to_string(), &previous_models)
+        .await;
+    assert_eq!(
+        previous.reasoning_effort,
+        Some(ReasoningEffortConfig::XHigh)
+    );
+}
+
+#[tokio::test]
+async fn account_rebind_refreshes_model_snapshot_and_preserves_turn_state() {
+    let (mut session, mut turn_context) = make_session_and_context().await;
+    let refreshed_context_window = 987_654;
+    let mut account_model = turn_context.model_info.clone();
+    account_model.context_window = Some(refreshed_context_window);
+    account_model.visibility = codex_protocol::openai_models::ModelVisibility::List;
+    account_model.supported_in_api = true;
+    session.services.models_manager =
+        Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+            /*auth_manager*/ None,
+            codex_protocol::openai_models::ModelsResponse {
+                models: vec![account_model],
+            },
+        ));
+
+    turn_context.final_output_json_schema = Some(json!({"type": "string"}));
+    let old_turn_metadata = Arc::clone(&turn_context.turn_metadata_state);
+    let old_turn_timing = Arc::clone(&turn_context.turn_timing_state);
+    let old_extension_data = Arc::clone(&turn_context.extension_data);
+    let old_sub_id = turn_context.sub_id.clone();
+    let session = Arc::new(session);
+
+    let refreshed = session
+        .refresh_account_scoped_turn_context(Arc::new(turn_context))
+        .await;
+
+    assert_eq!(
+        refreshed.model_info.context_window,
+        Some(refreshed_context_window)
+    );
+    assert!(
+        refreshed
+            .available_models
+            .iter()
+            .any(|model| model.model == refreshed.model_info.slug)
+    );
+    assert_eq!(refreshed.sub_id, old_sub_id);
+    assert_eq!(
+        refreshed.final_output_json_schema,
+        Some(json!({"type": "string"}))
+    );
+    assert!(Arc::ptr_eq(
+        &refreshed.turn_metadata_state,
+        &old_turn_metadata
+    ));
+    assert!(Arc::ptr_eq(&refreshed.turn_timing_state, &old_turn_timing));
+    assert!(Arc::ptr_eq(&refreshed.extension_data, &old_extension_data));
+}
+
+#[tokio::test]
+async fn account_rebind_recomputes_implicit_default_and_model_instructions_per_account() {
+    use codex_protocol::openai_models::ModelMessages;
+
+    fn with_instructions(mut model: ModelInfo, slug: &str, instructions: &str) -> ModelInfo {
+        model.slug = slug.to_string();
+        model.visibility = codex_protocol::openai_models::ModelVisibility::List;
+        model.supported_in_api = true;
+        model.model_messages = Some(ModelMessages {
+            instructions_template: Some(instructions.to_string()),
+            instructions_variables: None,
+            approvals: None,
+            collaboration_modes: None,
+            auto_review: None,
+            permissions: None,
+            token_budget: None,
+        });
+        model
+    }
+
+    let (mut session, mut turn_context) = make_session_and_context().await;
+    {
+        let mut state = session.state.lock().await;
+        state.session_configuration.configured_model = None;
+        state.session_configuration.allow_provider_model_fallback = false;
+        state.session_configuration.base_instructions_source = BaseInstructionsSource::Model;
+        state.session_configuration.base_instructions = "bundled neutral instructions".to_string();
+        let mut raw_config = (*state.session_configuration.original_config_do_not_use).clone();
+        raw_config.config_lock_save_fields_resolved_from_model_catalog = true;
+        state.session_configuration.original_config_do_not_use = Arc::new(raw_config);
+    }
+    turn_context.model_is_task_override = false;
+    turn_context.base_instructions = BaseInstructions {
+        text: "bundled neutral instructions".to_string(),
+    };
+    turn_context.base_instructions_is_model_derived = true;
+
+    let account_b_model = with_instructions(
+        turn_context.model_info.clone(),
+        "account-b-default",
+        "account B instructions",
+    );
+    session.services.models_manager =
+        Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+            /*auth_manager*/ None,
+            codex_protocol::openai_models::ModelsResponse {
+                models: vec![account_b_model],
+            },
+        ));
+
+    let refreshed_b = session
+        .refresh_account_scoped_turn_context(Arc::new(turn_context))
+        .await;
+    assert_eq!(refreshed_b.model_info.slug, "account-b-default");
+    assert_eq!(refreshed_b.base_instructions.text, "account B instructions");
+    let selected_lock = {
+        let state = session.state.lock().await;
+        let settings = refreshed_b
+            .managed_account_settings
+            .as_ref()
+            .expect("selected managed settings");
+        state
+            .session_configuration
+            .with_managed_account_settings_for_config_lock(settings)
+            .expect("matching model provenance")
+            .to_config_lockfile_toml()
+            .expect("selected config lock should serialize")
+    };
+    assert_eq!(
+        selected_lock.config.model.as_deref(),
+        Some("account-b-default")
+    );
+    assert_eq!(
+        selected_lock.config.instructions.as_deref(),
+        Some("account B instructions")
+    );
+    session
+        .commit_managed_account_settings(refreshed_b.as_ref())
+        .await
+        .expect("commit selected B settings");
+    {
+        let state = session.state.lock().await;
+        assert_eq!(
+            state.session_configuration.collaboration_mode.model(),
+            "account-b-default"
+        );
+        assert_eq!(
+            state.session_configuration.base_instructions,
+            "account B instructions"
+        );
+    }
+
+    // The slug stays the same, but a later account's catalog owns a distinct
+    // prompt. Model-derived instructions must not become a thread invariant.
+    let account_c_model = with_instructions(
+        refreshed_b.model_info.clone(),
+        "account-b-default",
+        "account C instructions",
+    );
+    session.services.models_manager =
+        Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+            /*auth_manager*/ None,
+            codex_protocol::openai_models::ModelsResponse {
+                models: vec![account_c_model],
+            },
+        ));
+    let refreshed_c = session
+        .refresh_account_scoped_turn_context(refreshed_b)
+        .await;
+    assert_eq!(refreshed_c.base_instructions.text, "account C instructions");
+    session
+        .commit_managed_account_settings(refreshed_c.as_ref())
+        .await
+        .expect("commit selected C settings");
+    assert_eq!(
+        session
+            .state
+            .lock()
+            .await
+            .session_configuration
+            .base_instructions,
+        "account C instructions"
+    );
+}
+
+async fn account_rebind_sampling_wire_instructions(
+    base_instructions_source: BaseInstructionsSource,
+) -> String {
+    use codex_models_manager::manager::StaticModelsManager;
+    use codex_protocol::openai_models::ModelMessages;
+
+    const LAUNCH_INSTRUCTIONS: &str = "launch account A model instructions";
+    const SELECTED_INSTRUCTIONS: &str = "selected account B model instructions";
+
+    let server = start_mock_server().await;
+    let response = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("selected-base-response"),
+            ev_completed("selected-base-response"),
+        ]),
+    )
+    .await;
+    let base_url = format!("{}/v1", server.uri());
+    let (mut session, mut launch_context, rx) =
+        Box::pin(make_session_and_context_with_auth_and_config_and_rx(
+            CodexAuth::from_api_key("Test API Key"),
+            Vec::new(),
+            move |config| {
+                config.model = None;
+                config.model_provider.base_url = Some(base_url);
+                config.model_provider.supports_websockets = false;
+            },
+        ))
+        .await;
+
+    {
+        let mut state = session.state.lock().await;
+        state.session_configuration.configured_model = None;
+        state.session_configuration.allow_provider_model_fallback = false;
+        state.session_configuration.base_instructions_source = base_instructions_source;
+        state.session_configuration.base_instructions = LAUNCH_INSTRUCTIONS.to_string();
+    }
+    {
+        let launch_context = Arc::get_mut(&mut launch_context)
+            .expect("launch context should be uniquely owned before admission refresh");
+        launch_context.model_is_task_override = false;
+        launch_context.base_instructions = BaseInstructions {
+            text: LAUNCH_INSTRUCTIONS.to_string(),
+        };
+        launch_context.base_instructions_is_model_derived =
+            base_instructions_source == BaseInstructionsSource::Model;
+    }
+
+    let mut selected_model = launch_context.model_info.clone();
+    selected_model.slug = "selected-account-b-default".to_string();
+    selected_model.priority = i32::MIN;
+    selected_model.visibility = codex_protocol::openai_models::ModelVisibility::List;
+    selected_model.supported_in_api = true;
+    selected_model.used_fallback_model_metadata = false;
+    selected_model.model_messages = Some(ModelMessages {
+        instructions_template: Some(SELECTED_INSTRUCTIONS.to_string()),
+        instructions_variables: None,
+        approvals: None,
+        collaboration_modes: None,
+        auto_review: None,
+        permissions: None,
+        token_budget: None,
+    });
+    let selected_models: SharedModelsManager = Arc::new(StaticModelsManager::new(
+        /*auth_manager*/ None,
+        codex_protocol::openai_models::ModelsResponse {
+            models: vec![selected_model],
+        },
+    ));
+    Arc::get_mut(&mut session)
+        .expect("test session should be uniquely owned before task start")
+        .services
+        .models_manager = selected_models;
+
+    let selected_context =
+        Box::pin(session.refresh_account_scoped_turn_context(launch_context)).await;
+    assert_eq!(
+        selected_context.model_info.slug,
+        "selected-account-b-default"
+    );
+    assert!(selected_context.managed_account_settings.is_some());
+    Box::pin(session.commit_managed_account_settings(selected_context.as_ref()))
+        .await
+        .expect("selected account settings should commit before sampling");
+    Box::pin(session.spawn_task(
+        Arc::clone(&selected_context),
+        vec![TurnInput::UserInput {
+            content: vec![UserInput::Text {
+                text: "sample with selected account".to_string(),
+                text_elements: Vec::new(),
+            }],
+            client_id: None,
+        }],
+        crate::tasks::RegularTask::new(),
+    ))
+    .await;
+    let terminal = recv_terminal_event(&rx, TerminalEventKind::TurnComplete).await;
+    assert!(matches!(terminal.msg, EventMsg::TurnComplete(_)));
+
+    response
+        .single_request()
+        .body_json()
+        .get("instructions")
+        .and_then(serde_json::Value::as_str)
+        .expect("sampling request should contain base instructions")
+        .to_string()
+}
+
+#[test]
+fn account_rebind_selected_base_instructions_reach_sampling_wire() {
+    // The full session + RegularTask future is intentionally exercised here
+    // instead of serializing a Prompt directly. Give this debug-build-only
+    // test future enough stack without imposing RUST_MIN_STACK on the suite.
+    std::thread::Builder::new()
+        .name("managed-base-instructions-wire".to_string())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build managed base-instructions test runtime")
+                .block_on(async {
+                    const LAUNCH_INSTRUCTIONS: &str = "launch account A model instructions";
+                    const SELECTED_INSTRUCTIONS: &str = "selected account B model instructions";
+
+                    let model_derived = Box::pin(account_rebind_sampling_wire_instructions(
+                        BaseInstructionsSource::Model,
+                    ))
+                    .await;
+                    assert_eq!(model_derived, SELECTED_INSTRUCTIONS);
+                    assert!(!model_derived.contains(LAUNCH_INSTRUCTIONS));
+
+                    for source in [
+                        BaseInstructionsSource::Config,
+                        BaseInstructionsSource::History,
+                    ] {
+                        let invariant =
+                            Box::pin(account_rebind_sampling_wire_instructions(source)).await;
+                        assert_eq!(invariant, LAUNCH_INSTRUCTIONS, "source {source:?}");
+                        assert!(!invariant.contains(SELECTED_INSTRUCTIONS));
+                    }
+                });
+        })
+        .expect("spawn managed base-instructions wire test")
+        .join()
+        .expect("managed base-instructions wire test should not panic");
+}
+
+#[tokio::test]
+async fn account_rebind_preserves_explicit_model_even_when_it_matches_neutral_preview() {
+    let (mut session, mut turn_context) = make_session_and_context().await;
+    let explicit_model = turn_context.model_info.slug.clone();
+    {
+        let mut state = session.state.lock().await;
+        state.session_configuration.configured_model = Some(explicit_model.clone());
+        state.session_configuration.allow_provider_model_fallback = false;
+        state
+            .session_configuration
+            .collaboration_mode
+            .settings
+            .model = explicit_model.clone();
+    }
+    turn_context.model_is_task_override = false;
+
+    let mut selected_default = turn_context.model_info.clone();
+    selected_default.slug = "selected-account-default".to_string();
+    selected_default.priority = -10;
+    selected_default.visibility = codex_protocol::openai_models::ModelVisibility::List;
+    selected_default.supported_in_api = true;
+    let mut explicit_metadata = turn_context.model_info.clone();
+    explicit_metadata.priority = 10;
+    explicit_metadata.visibility = codex_protocol::openai_models::ModelVisibility::List;
+    explicit_metadata.supported_in_api = true;
+    session.services.models_manager =
+        Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+            /*auth_manager*/ None,
+            codex_protocol::openai_models::ModelsResponse {
+                models: vec![selected_default, explicit_metadata],
+            },
+        ));
+
+    let refreshed = session
+        .refresh_account_scoped_turn_context(Arc::new(turn_context))
+        .await;
+    assert_eq!(refreshed.model_info.slug, explicit_model);
+    assert_eq!(
+        refreshed.config.model.as_deref(),
+        Some(explicit_model.as_str())
+    );
+}
+
+#[tokio::test]
+async fn account_rebind_preserves_explicit_and_history_base_instructions() {
+    for source in [
+        BaseInstructionsSource::Config,
+        BaseInstructionsSource::History,
+    ] {
+        let (mut session, mut turn_context) = make_session_and_context().await;
+        let invariant = format!("{source:?} instructions");
+        {
+            let mut state = session.state.lock().await;
+            state.session_configuration.base_instructions_source = source;
+            state.session_configuration.base_instructions = invariant.clone();
+        }
+        turn_context.base_instructions = BaseInstructions {
+            text: invariant.clone(),
+        };
+        turn_context.base_instructions_is_model_derived = false;
+
+        let mut selected_model = turn_context.model_info.clone();
+        selected_model.model_messages = None;
+        selected_model.visibility = codex_protocol::openai_models::ModelVisibility::List;
+        selected_model.supported_in_api = true;
+        session.services.models_manager =
+            Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+                /*auth_manager*/ None,
+                codex_protocol::openai_models::ModelsResponse {
+                    models: vec![selected_model],
+                },
+            ));
+
+        let refreshed = session
+            .refresh_account_scoped_turn_context(Arc::new(turn_context))
+            .await;
+        assert_eq!(refreshed.base_instructions.text, invariant);
+        session
+            .commit_managed_account_settings(refreshed.as_ref())
+            .await
+            .expect("commit selected settings");
+        assert_eq!(
+            session
+                .state
+                .lock()
+                .await
+                .session_configuration
+                .base_instructions,
+            invariant
+        );
+    }
+}
+
+#[tokio::test]
+async fn account_rebind_rejects_any_concurrent_session_settings_revision() {
+    let (session, turn_context) = make_session_and_context().await;
+    let refreshed = session
+        .refresh_account_scoped_turn_context(Arc::new(turn_context))
+        .await;
+    let staged_revision = refreshed
+        .managed_account_settings
+        .as_ref()
+        .expect("managed settings should be staged")
+        .session_configuration_revision;
+
+    session
+        .update_settings(SessionSettingsUpdate {
+            reasoning_summary: Some(codex_protocol::config_types::ReasoningSummary::Concise),
+            ..Default::default()
+        })
+        .await
+        .expect("concurrent settings update should apply");
+    assert_eq!(
+        session
+            .state
+            .lock()
+            .await
+            .session_configuration
+            .settings_revision,
+        staged_revision.wrapping_add(1)
+    );
+
+    session
+        .commit_managed_account_settings(refreshed.as_ref())
+        .await
+        .expect_err("stale managed settings must not overwrite a concurrent update");
+    assert_eq!(
+        session
+            .state
+            .lock()
+            .await
+            .session_configuration
+            .model_reasoning_summary,
+        Some(codex_protocol::config_types::ReasoningSummary::Concise)
+    );
+}
+
+#[tokio::test]
+async fn first_admitted_account_sets_stable_multi_agent_version() {
+    let (mut session, mut turn_context) = make_session_and_context().await;
+
+    // Simulate a fresh managed session: launch-account context construction
+    // may preview A's catalog, but must not populate this session-wide cell.
+    session.multi_agent_version = OnceLock::new();
+    let mut per_turn_config = (*turn_context.config).clone();
+    per_turn_config.agents_enabled = true;
+    let _ = per_turn_config.features.disable(Feature::MultiAgentV2);
+    turn_context.config = Arc::new(per_turn_config);
+    turn_context.model_info.multi_agent_version = Some(MultiAgentVersion::V1);
+    turn_context.multi_agent_version = MultiAgentVersion::V1;
+    turn_context.multi_agent_version_is_task_override = false;
+
+    let mut account_b_model = turn_context.model_info.clone();
+    account_b_model.multi_agent_version = Some(MultiAgentVersion::V2);
+    account_b_model.visibility = codex_protocol::openai_models::ModelVisibility::List;
+    account_b_model.supported_in_api = true;
+    session.services.models_manager =
+        Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+            /*auth_manager*/ None,
+            codex_protocol::openai_models::ModelsResponse {
+                models: vec![account_b_model],
+            },
+        ));
+
+    assert_eq!(session.multi_agent_version(), None);
+    let refreshed = session
+        .refresh_account_scoped_turn_context(Arc::new(turn_context))
+        .await;
+
+    assert_eq!(refreshed.multi_agent_version, MultiAgentVersion::V2);
+    assert_eq!(session.multi_agent_version(), Some(MultiAgentVersion::V2));
+
+    // Once a real turn has selected the thread runtime, later account/model
+    // catalogs cannot silently change the tool/history contract.
+    let mut account_c_model = refreshed.model_info.clone();
+    account_c_model.multi_agent_version = Some(MultiAgentVersion::V1);
+    session.services.models_manager =
+        Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+            /*auth_manager*/ None,
+            codex_protocol::openai_models::ModelsResponse {
+                models: vec![account_c_model],
+            },
+        ));
+    let refreshed_again = session.refresh_account_scoped_turn_context(refreshed).await;
+
+    assert_eq!(refreshed_again.multi_agent_version, MultiAgentVersion::V2);
+    assert_eq!(session.multi_agent_version(), Some(MultiAgentVersion::V2));
+}
+
+#[tokio::test]
+async fn account_rebind_preserves_task_multi_agent_override() {
+    let (mut session, mut turn_context) = make_session_and_context().await;
+    session.multi_agent_version = OnceLock::new();
+    turn_context.multi_agent_version = MultiAgentVersion::Disabled;
+    turn_context.multi_agent_version_is_task_override = true;
+
+    let mut account_b_model = turn_context.model_info.clone();
+    account_b_model.multi_agent_version = Some(MultiAgentVersion::V2);
+    account_b_model.visibility = codex_protocol::openai_models::ModelVisibility::List;
+    account_b_model.supported_in_api = true;
+    session.services.models_manager =
+        Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+            /*auth_manager*/ None,
+            codex_protocol::openai_models::ModelsResponse {
+                models: vec![account_b_model],
+            },
+        ));
+
+    let session = Arc::new(session);
+    let refreshed = session
+        .refresh_account_scoped_turn_context(Arc::new(turn_context))
+        .await;
+
+    assert_eq!(refreshed.multi_agent_version, MultiAgentVersion::Disabled);
+    assert_eq!(session.multi_agent_version(), None);
+}
+
+#[tokio::test]
+async fn account_rebind_preserves_and_revalidates_review_reasoning_overrides() {
+    use codex_protocol::config_types::ReasoningSummary;
+    use codex_protocol::openai_models::ReasoningEffortPreset;
+
+    fn effort(effort: ReasoningEffortConfig) -> ReasoningEffortPreset {
+        ReasoningEffortPreset {
+            description: effort.to_string(),
+            effort,
+        }
+    }
+
+    let (mut session, mut turn_context) = make_session_and_context().await;
+    let review_model = "account-specific-review-model";
+    let mut account_a_model = turn_context.model_info.clone();
+    account_a_model.slug = review_model.to_string();
+    account_a_model.default_reasoning_level = Some(ReasoningEffortConfig::Medium);
+    account_a_model.supported_reasoning_levels = vec![
+        effort(ReasoningEffortConfig::Minimal),
+        effort(ReasoningEffortConfig::Medium),
+        effort(ReasoningEffortConfig::XHigh),
+    ];
+
+    let mut review_config = (*turn_context.config).clone();
+    review_config.model = Some(review_model.to_string());
+    // Review construction clamped the session's unsupported High effort to
+    // A's midpoint. Its explicit summary is task-local too.
+    review_config.model_reasoning_effort = Some(ReasoningEffortConfig::Medium);
+    review_config.model_reasoning_summary = Some(ReasoningSummary::Concise);
+    turn_context.config = Arc::new(review_config);
+    turn_context.model_info = account_a_model;
+    turn_context.model_is_task_override = true;
+    turn_context.reasoning_effort = Some(ReasoningEffortConfig::Medium);
+    turn_context.configured_reasoning_effort = Some(ReasoningEffortConfig::Medium);
+    turn_context.reasoning_summary = ReasoningSummary::Concise;
+
+    {
+        let mut state = session.state.lock().await;
+        state
+            .session_configuration
+            .collaboration_mode
+            .settings
+            .reasoning_effort = Some(ReasoningEffortConfig::High);
+        state.session_configuration.model_reasoning_summary = Some(ReasoningSummary::Detailed);
+    }
+
+    let mut account_b_model = turn_context.model_info.clone();
+    account_b_model.default_reasoning_level = Some(ReasoningEffortConfig::High);
+    account_b_model.supported_reasoning_levels = vec![
+        effort(ReasoningEffortConfig::Medium),
+        effort(ReasoningEffortConfig::High),
+    ];
+    account_b_model.visibility = codex_protocol::openai_models::ModelVisibility::List;
+    account_b_model.supported_in_api = true;
+    session.services.models_manager =
+        Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+            /*auth_manager*/ None,
+            codex_protocol::openai_models::ModelsResponse {
+                models: vec![account_b_model],
+            },
+        ));
+
+    let refreshed = session
+        .refresh_account_scoped_turn_context(Arc::new(turn_context))
+        .await;
+    assert_eq!(
+        refreshed.reasoning_effort,
+        Some(ReasoningEffortConfig::Medium)
+    );
+    assert_eq!(
+        refreshed.config.model_reasoning_effort,
+        Some(ReasoningEffortConfig::Medium)
+    );
+    assert_eq!(refreshed.reasoning_summary, ReasoningSummary::Concise);
+    assert_eq!(
+        refreshed.config.model_reasoning_summary,
+        Some(ReasoningSummary::Concise)
+    );
+
+    // If a later selected catalog no longer supports the task override, clamp
+    // it to that model's supported midpoint.
+    let mut account_c_model = refreshed.model_info.clone();
+    account_c_model.supported_reasoning_levels = vec![
+        effort(ReasoningEffortConfig::Low),
+        effort(ReasoningEffortConfig::High),
+    ];
+    session.services.models_manager =
+        Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+            /*auth_manager*/ None,
+            codex_protocol::openai_models::ModelsResponse {
+                models: vec![account_c_model],
+            },
+        ));
+    let refreshed_again = session.refresh_account_scoped_turn_context(refreshed).await;
+    assert_eq!(
+        refreshed_again.reasoning_effort,
+        Some(ReasoningEffortConfig::Low)
+    );
+    assert_eq!(refreshed_again.reasoning_summary, ReasoningSummary::Concise);
+}
+
+#[tokio::test]
+async fn account_rebind_replaces_old_model_defaults_and_preserves_turn_overrides() {
+    use codex_protocol::config_types::ReasoningSummary;
+    use codex_protocol::openai_models::ModelMessages;
+    use codex_protocol::openai_models::ModelTokenBudgetConfig;
+
+    fn model_defaults(marker: &str, threshold: i64) -> ModelTokenBudgetConfig {
+        ModelTokenBudgetConfig {
+            reminder_threshold_tokens: threshold,
+            reminder_message_template: format!("{marker}: {{n_remaining}}"),
+            guidance_message: format!("{marker} guidance"),
+            auto_compact_fallback_prompt: format!("{marker} compact"),
+            auto_compact_fallback_buffer_tokens: threshold + 1,
+        }
+    }
+
+    let (mut session, mut turn_context) = make_session_and_context().await;
+    let requested_model = "account-specific-review-model";
+
+    let mut old_model = turn_context.model_info.clone();
+    old_model.slug = requested_model.to_string();
+    old_model.default_reasoning_summary = ReasoningSummary::Concise;
+    old_model.model_messages = Some(ModelMessages {
+        instructions_template: None,
+        instructions_variables: None,
+        approvals: None,
+        collaboration_modes: None,
+        auto_review: None,
+        permissions: None,
+        token_budget: Some(model_defaults("account-a", 1_111)),
+    });
+    old_model.service_tiers.clear();
+
+    let mut old_config = (*turn_context.config).clone();
+    old_config.model = Some(requested_model.to_string());
+    old_config
+        .features
+        .enable(Feature::TokenBudget)
+        .expect("test config should allow token budget");
+    old_config
+        .features
+        .enable(Feature::FastMode)
+        .expect("test config should allow fast mode");
+    old_config.token_budget = Some(crate::config::TokenBudgetConfig::default());
+    // Account A filtered the configured tier because its catalog did not
+    // advertise it. The raw setting must still be available when B is chosen.
+    old_config.service_tier = None;
+    old_config.compact_prompt = Some("preserve this task override".to_string());
+    super::token_budget::apply_model_defaults(&mut old_config, &old_model);
+    turn_context.config = Arc::new(old_config);
+    turn_context.model_info = old_model;
+    turn_context.reasoning_summary = ReasoningSummary::Concise;
+
+    {
+        let mut state = session.state.lock().await;
+        let mut raw_config = (*state.session_configuration.original_config_do_not_use).clone();
+        raw_config
+            .features
+            .enable(Feature::TokenBudget)
+            .expect("test config should allow token budget");
+        raw_config
+            .features
+            .enable(Feature::FastMode)
+            .expect("test config should allow fast mode");
+        raw_config.token_budget = Some(crate::config::TokenBudgetConfig::default());
+        raw_config.service_tier = Some(ServiceTier::Fast.request_value().to_string());
+        raw_config.config_lock_save_fields_resolved_from_model_catalog = true;
+        state.session_configuration.original_config_do_not_use = Arc::new(raw_config);
+        state.session_configuration.configured_model = Some(requested_model.to_string());
+        state.session_configuration.allow_provider_model_fallback = false;
+        state
+            .session_configuration
+            .collaboration_mode
+            .settings
+            .model = requested_model.to_string();
+        state.session_configuration.configured_service_tier =
+            Some(ServiceTier::Fast.request_value().to_string());
+        state.session_configuration.service_tier = None;
+        state.session_configuration.model_reasoning_summary = None;
+    }
+
+    let mut account_b_model = turn_context.model_info.clone();
+    account_b_model.context_window = Some(222_222);
+    account_b_model.default_reasoning_summary = ReasoningSummary::Detailed;
+    account_b_model
+        .model_messages
+        .as_mut()
+        .expect("test model messages")
+        .token_budget = Some(model_defaults("account-b", 2_222));
+    account_b_model.service_tiers = vec![ModelServiceTier {
+        id: ServiceTier::Fast.request_value().to_string(),
+        name: "Fast".to_string(),
+        description: "Priority".to_string(),
+    }];
+    session.services.models_manager =
+        Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+            /*auth_manager*/ None,
+            codex_protocol::openai_models::ModelsResponse {
+                models: vec![account_b_model],
+            },
+        ));
+
+    let refreshed = Arc::new(session)
+        .refresh_account_scoped_turn_context(Arc::new(turn_context))
+        .await;
+
+    assert_eq!(
+        refreshed
+            .managed_account_settings
+            .as_ref()
+            .and_then(|settings| settings.config_lock_resolved_config.token_budget.as_ref())
+            .and_then(|budget| budget.reminder_threshold_tokens),
+        Some(2_222)
+    );
+
+    assert_eq!(refreshed.model_info.context_window, Some(222_222));
+    assert_eq!(refreshed.reasoning_summary, ReasoningSummary::Detailed);
+    assert_eq!(
+        refreshed
+            .config
+            .token_budget
+            .as_ref()
+            .and_then(|budget| budget.reminder_threshold_tokens),
+        Some(2_222)
+    );
+    assert_eq!(
+        refreshed.config.service_tier,
+        Some(ServiceTier::Fast.request_value().to_string())
+    );
+    assert_eq!(refreshed.config.model.as_deref(), Some(requested_model));
+    assert_eq!(
+        refreshed.config.compact_prompt.as_deref(),
+        Some("preserve this task override")
     );
 }
 
@@ -4471,7 +5317,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
             source: SessionSource::Exec,
             thread_source: None,
             originator: "test_originator".to_string(),
-            base_instructions: BaseInstructions::default(),
+            base_instructions: Some(BaseInstructions::default()),
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
@@ -4699,6 +5545,10 @@ async fn session_settings_null_service_tier_update_uses_default_service_tier() {
         updated.service_tier,
         Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string())
     );
+    assert_eq!(
+        updated.configured_service_tier,
+        Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string())
+    );
 }
 
 #[tokio::test]
@@ -4714,6 +5564,10 @@ async fn session_settings_legacy_fast_service_tier_update_uses_priority_request_
 
     assert_eq!(
         updated.service_tier,
+        Some(ServiceTier::Fast.request_value().to_string())
+    );
+    assert_eq!(
+        updated.configured_service_tier,
         Some(ServiceTier::Fast.request_value().to_string())
     );
 }
@@ -4737,8 +5591,12 @@ pub(crate) async fn make_session_configuration_for_tests() -> SessionConfigurati
 
     SessionConfiguration {
         provider: create_model_provider(config.model_provider.clone(), /*auth_manager*/ None),
+        settings_revision: 0,
+        configured_model: config.model.clone(),
+        allow_provider_model_fallback: false,
         collaboration_mode,
         model_reasoning_summary: config.model_reasoning_summary,
+        configured_service_tier: config.service_tier.clone(),
         developer_instructions: config.developer_instructions.clone(),
         service_tier: None,
         personality: config.personality,
@@ -4746,6 +5604,11 @@ pub(crate) async fn make_session_configuration_for_tests() -> SessionConfigurati
             .base_instructions
             .clone()
             .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
+        base_instructions_source: if config.base_instructions.is_some() {
+            BaseInstructionsSource::Config
+        } else {
+            BaseInstructionsSource::Model
+        },
         compact_prompt: config.compact_prompt.clone(),
         approval_policy: config.permissions.approval_policy.clone(),
         approvals_reviewer: config.approvals_reviewer,
@@ -5532,8 +6395,12 @@ async fn session_new_fails_when_zsh_fork_enabled_without_packaged_zsh() {
             config.model_provider.clone(),
             Some(Arc::clone(&auth_manager)),
         ),
+        settings_revision: 0,
+        configured_model: config.model.clone(),
+        allow_provider_model_fallback: false,
         collaboration_mode,
         model_reasoning_summary: config.model_reasoning_summary,
+        configured_service_tier: config.service_tier.clone(),
         developer_instructions: config.developer_instructions.clone(),
         service_tier: None,
         personality: config.personality,
@@ -5541,6 +6408,11 @@ async fn session_new_fails_when_zsh_fork_enabled_without_packaged_zsh() {
             .base_instructions
             .clone()
             .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
+        base_instructions_source: if config.base_instructions.is_some() {
+            BaseInstructionsSource::Config
+        } else {
+            BaseInstructionsSource::Model
+        },
         compact_prompt: config.compact_prompt.clone(),
         approval_policy: config.permissions.approval_policy.clone(),
         approvals_reviewer: config.approvals_reviewer,
@@ -5672,8 +6544,12 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
             config.model_provider.clone(),
             Some(Arc::clone(&auth_manager)),
         ),
+        settings_revision: 0,
+        configured_model: config.model.clone(),
+        allow_provider_model_fallback: false,
         collaboration_mode,
         model_reasoning_summary: config.model_reasoning_summary,
+        configured_service_tier: config.service_tier.clone(),
         developer_instructions: config.developer_instructions.clone(),
         service_tier: None,
         personality: config.personality,
@@ -5681,6 +6557,11 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
             .base_instructions
             .clone()
             .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
+        base_instructions_source: if config.base_instructions.is_some() {
+            BaseInstructionsSource::Config
+        } else {
+            BaseInstructionsSource::Model
+        },
         compact_prompt: config.compact_prompt.clone(),
         approval_policy: config.permissions.approval_policy.clone(),
         approvals_reviewer: config.approvals_reviewer,
@@ -5885,6 +6766,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         mcp_prewarm_task: std::sync::Mutex::new(None),
         conversation: Arc::new(RealtimeConversationManager::new()),
         active_turn: Mutex::new(None),
+        pending_admission_registry: Arc::new(crate::state::PendingAdmissionRegistry::default()),
         pending_user_message_admissions: Default::default(),
         input_queue: super::input_queue::InputQueue::new(),
         guardian_review_session: crate::guardian::GuardianReviewSessionManager::default(),
@@ -5945,8 +6827,12 @@ async fn make_session_with_config_and_rx(
             config.model_provider.clone(),
             Some(Arc::clone(&auth_manager)),
         ),
+        settings_revision: 0,
+        configured_model: config.model.clone(),
+        allow_provider_model_fallback: false,
         collaboration_mode,
         model_reasoning_summary: config.model_reasoning_summary,
+        configured_service_tier: config.service_tier.clone(),
         developer_instructions: config.developer_instructions.clone(),
         service_tier: None,
         personality: config.personality,
@@ -5954,6 +6840,11 @@ async fn make_session_with_config_and_rx(
             .base_instructions
             .clone()
             .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
+        base_instructions_source: if config.base_instructions.is_some() {
+            BaseInstructionsSource::Config
+        } else {
+            BaseInstructionsSource::Model
+        },
         compact_prompt: config.compact_prompt.clone(),
         approval_policy: config.permissions.approval_policy.clone(),
         approvals_reviewer: config.approvals_reviewer,
@@ -6058,8 +6949,12 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
             config.model_provider.clone(),
             Some(Arc::clone(&auth_manager)),
         ),
+        settings_revision: 0,
+        configured_model: config.model.clone(),
+        allow_provider_model_fallback: false,
         collaboration_mode,
         model_reasoning_summary: config.model_reasoning_summary,
+        configured_service_tier: config.service_tier.clone(),
         developer_instructions: config.developer_instructions.clone(),
         service_tier: None,
         personality: config.personality,
@@ -6067,6 +6962,11 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
             .base_instructions
             .clone()
             .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
+        base_instructions_source: if config.base_instructions.is_some() {
+            BaseInstructionsSource::Config
+        } else {
+            BaseInstructionsSource::Model
+        },
         compact_prompt: config.compact_prompt.clone(),
         approval_policy: config.permissions.approval_policy.clone(),
         approvals_reviewer: config.approvals_reviewer,
@@ -6840,6 +7740,7 @@ async fn submit_with_id_captures_current_span_trace_context() {
         rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: completed_session_loop_termination(),
+        pending_admission_registry: Default::default(),
     };
 
     let _trace_test_context = install_test_tracing("codex-core-tests");
@@ -7395,7 +8296,7 @@ async fn shutdown_complete_does_not_append_to_thread_store_after_shutdown() {
             source: SessionSource::Exec,
             thread_source: None,
             originator: "test_originator".to_string(),
-            base_instructions: BaseInstructions::default(),
+            base_instructions: Some(BaseInstructions::default()),
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
@@ -7474,7 +8375,7 @@ async fn submission_loop_channel_close_runs_full_thread_teardown() {
             source: SessionSource::Exec,
             thread_source: None,
             originator: "test_originator".to_string(),
-            base_instructions: BaseInstructions::default(),
+            base_instructions: Some(BaseInstructions::default()),
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
@@ -7626,6 +8527,7 @@ async fn shutdown_and_wait_allows_multiple_waiters() {
         rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(session_loop_handle),
+        pending_admission_registry: Default::default(),
     });
 
     let waiter_1 = {
@@ -7662,6 +8564,7 @@ async fn shutdown_and_wait_waits_when_shutdown_is_already_in_progress() {
         rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(session_loop_handle),
+        pending_admission_registry: Default::default(),
     });
 
     let waiter = {
@@ -7698,6 +8601,7 @@ async fn shutdown_and_wait_shuts_down_cached_guardian_subagent() {
         rx_event: parent_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(parent_session_loop_handle),
+        pending_admission_registry: Default::default(),
     };
 
     let (child_session, _child_turn_context) = make_session_and_context().await;
@@ -7720,6 +8624,7 @@ async fn shutdown_and_wait_shuts_down_cached_guardian_subagent() {
         rx_event: child_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(child_session_loop_handle),
+        pending_admission_registry: Default::default(),
     };
     parent_session
         .guardian_review_session
@@ -7752,6 +8657,7 @@ async fn cached_guardian_subagent_exposes_its_rollout_path() {
         rx_event: child_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(child_session_loop_handle),
+        pending_admission_registry: Default::default(),
     };
     parent_session
         .guardian_review_session
@@ -7783,6 +8689,7 @@ async fn shutdown_and_wait_shuts_down_tracked_ephemeral_guardian_review() {
         rx_event: parent_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(parent_session_loop_handle),
+        pending_admission_registry: Default::default(),
     };
 
     let (child_session, _child_turn_context) = make_session_and_context().await;
@@ -7805,6 +8712,7 @@ async fn shutdown_and_wait_shuts_down_tracked_ephemeral_guardian_review() {
         rx_event: child_rx_event,
         agent_status: watch::channel(AgentStatus::PendingInit).1,
         session_loop_termination: session_loop_termination_from_handle(child_session_loop_handle),
+        pending_admission_registry: Default::default(),
     };
     parent_session
         .guardian_review_session
@@ -7889,8 +8797,12 @@ where
             config.model_provider.clone(),
             Some(Arc::clone(&auth_manager)),
         ),
+        settings_revision: 0,
+        configured_model: config.model.clone(),
+        allow_provider_model_fallback: false,
         collaboration_mode,
         model_reasoning_summary: config.model_reasoning_summary,
+        configured_service_tier: config.service_tier.clone(),
         developer_instructions: config.developer_instructions.clone(),
         service_tier: None,
         personality: config.personality,
@@ -7898,6 +8810,11 @@ where
             .base_instructions
             .clone()
             .unwrap_or_else(|| model_info.get_model_instructions(config.personality)),
+        base_instructions_source: if config.base_instructions.is_some() {
+            BaseInstructionsSource::Config
+        } else {
+            BaseInstructionsSource::Model
+        },
         compact_prompt: config.compact_prompt.clone(),
         approval_policy: config.permissions.approval_policy.clone(),
         approvals_reviewer: config.approvals_reviewer,
@@ -8101,6 +9018,7 @@ where
         mcp_prewarm_task: std::sync::Mutex::new(None),
         conversation: Arc::new(RealtimeConversationManager::new()),
         active_turn: Mutex::new(None),
+        pending_admission_registry: Arc::new(crate::state::PendingAdmissionRegistry::default()),
         pending_user_message_admissions: Default::default(),
         input_queue: super::input_queue::InputQueue::new(),
         guardian_review_session: crate::guardian::GuardianReviewSessionManager::default(),
@@ -8886,13 +9804,18 @@ async fn record_context_updates_use_environment_permission_profile_and_workspace
 async fn record_context_updates_emits_environment_item_for_time_changes() {
     let (session, previous_context) = make_session_and_context().await;
     let previous_context = Arc::new(previous_context);
+    let updated_timezone = if previous_context.timezone.as_deref() == Some("Etc/UTC") {
+        "America/Los_Angeles"
+    } else {
+        "Etc/UTC"
+    };
     let mut current_context = previous_context
         .with_model(
             previous_context.model_info.slug.clone(),
             &session.services.models_manager,
         )
         .await;
-    current_context.timezone = Some("Europe/Berlin".to_string());
+    current_context.timezone = Some(updated_timezone.to_string());
 
     let update_items =
         record_context_update_items(&session, previous_context, current_context).await;
@@ -8903,7 +9826,7 @@ async fn record_context_updates_emits_environment_item_for_time_changes() {
         .expect("environment update item should be emitted");
     let current_date = chrono::Local::now().format("%Y-%m-%d").to_string();
     assert!(environment_update.contains(&format!("<current_date>{current_date}</current_date>")));
-    assert!(environment_update.contains("<timezone>Europe/Berlin</timezone>"));
+    assert!(environment_update.contains(&format!("<timezone>{updated_timezone}</timezone>")));
 }
 
 #[tokio::test]
@@ -9839,7 +10762,7 @@ async fn attach_in_memory_thread_store(
             source: SessionSource::Exec,
             thread_source: None,
             originator: "test_originator".to_string(),
-            base_instructions: BaseInstructions::default(),
+            base_instructions: Some(BaseInstructions::default()),
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
@@ -11709,4 +12632,1185 @@ async fn session_start_hooks_require_project_trust_without_config_toml() -> std:
     }
 
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_committed_task_token_still_emits_turn_aborted() {
+    let (session, turn_context, rx) = make_session_and_context_with_rx().await;
+    let (_startup_prewarm_tx, startup_prewarm_rx) = tokio::sync::oneshot::channel::<()>();
+    let startup_prewarm = tokio::spawn(async move {
+        let _ = startup_prewarm_rx.await;
+        Ok(test_model_client_session())
+    });
+    session
+        .set_session_startup_prewarm(
+            crate::session_startup_prewarm::SessionStartupPrewarmHandle::new(
+                startup_prewarm,
+                std::time::Instant::now(),
+                crate::client::WEBSOCKET_CONNECT_TIMEOUT,
+            ),
+        )
+        .await;
+    session
+        .spawn_task(
+            Arc::clone(&turn_context),
+            Vec::new(),
+            crate::tasks::RegularTask::new(),
+        )
+        .await;
+
+    let started = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("turn started should be delivered")
+        .expect("event channel should remain open");
+    assert!(matches!(
+        started.msg,
+        EventMsg::TurnStarted(TurnStartedEvent { ref turn_id, .. })
+            if turn_id == &turn_context.sub_id
+    ));
+
+    {
+        let active = session.active_turn.lock().await;
+        active
+            .as_ref()
+            .and_then(|turn| turn.task.as_ref())
+            .expect("committed running task")
+            .cancellation_token
+            .cancel();
+    }
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+
+    let aborted = recv_terminal_event(&rx, TerminalEventKind::TurnAborted).await;
+    assert!(matches!(
+        aborted.msg,
+        EventMsg::TurnAborted(TurnAbortedEvent { ref turn_id, .. })
+            if turn_id.as_deref() == Some(turn_context.sub_id.as_str())
+    ));
+}
+
+#[cfg(unix)]
+const MANAGED_PENDING_TEST_ACCOUNT_ID: &str = "account-123";
+
+#[cfg(unix)]
+const MANAGED_PENDING_TEST_ID_TOKEN: &str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJlbWFpbCI6InVzZXJAZXhhbXBsZS5jb20iLCJlbWFpbF92ZXJpZmllZCI6dHJ1ZSwiaHR0cHM6Ly9hcGkub3BlbmFpLmNvbS9hdXRoIjp7ImNoYXRncHRfdXNlcl9pZCI6InVzZXItMTIzNDUiLCJ1c2VyX2lkIjoidXNlci0xMjM0NSIsImNoYXRncHRfcGxhbl90eXBlIjoicHJvIiwiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjb3VudC0xMjMifX0.c2ln";
+
+#[cfg(unix)]
+struct ManagedPendingProbeTask {
+    dispatch_calls: Arc<std::sync::atomic::AtomicUsize>,
+    captured_input: Option<async_channel::Sender<Vec<TurnInput>>>,
+}
+
+#[cfg(unix)]
+impl SessionTask for ManagedPendingProbeTask {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Regular
+    }
+
+    fn span_name(&self) -> &'static str {
+        "session_task.managed_pending_probe"
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        _session: Arc<Session>,
+        _ctx: Arc<TurnContext>,
+        input: Vec<TurnInput>,
+        cancellation_token: CancellationToken,
+    ) -> SessionTaskResult {
+        self.dispatch_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(captured_input) = &self.captured_input {
+            captured_input
+                .send(input)
+                .await
+                .expect("managed pending input receiver should remain open");
+        }
+        cancellation_token.cancelled().await;
+        Ok(None)
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum ManagedPendingPrepareBehavior {
+    Block,
+    Ready,
+    RefuseOnceThenReady,
+    BlockThenRefuseOnceThenReady,
+}
+
+#[cfg(unix)]
+fn write_managed_pending_test_auth(auth_home: &Path) {
+    std::fs::create_dir_all(auth_home).expect("create managed account home");
+    let auth = json!({
+        "tokens": {
+            "id_token": MANAGED_PENDING_TEST_ID_TOKEN,
+            "access_token": "test-access-token",
+            "refresh_token": "test-refresh-token",
+            "account_id": MANAGED_PENDING_TEST_ACCOUNT_ID,
+        },
+        "last_refresh": "2099-01-01T00:00:00Z",
+    });
+    std::fs::write(
+        auth_home.join("auth.json"),
+        serde_json::to_vec_pretty(&auth).expect("serialize managed auth"),
+    )
+    .expect("write managed auth");
+}
+
+#[cfg(unix)]
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(unix)]
+fn write_managed_pending_test_broker(
+    temp: &tempfile::TempDir,
+    auth_home: &Path,
+    prepare_behavior: ManagedPendingPrepareBehavior,
+) -> (PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let broker = temp.path().join("turn-auth-broker");
+    let request_log = temp.path().join("broker-requests.jsonl");
+    let prepare_seen = temp.path().join("prepare-seen");
+    let first_prepare_refused = temp.path().join("first-prepare-refused");
+    let prepare_release = temp.path().join("prepare-release");
+    let ready_response = serde_json::to_string(&json!({
+        "protocolVersion": 1,
+        "status": "ready",
+        "selectionId": "managed-test-selection",
+        "label": "managed-test-account",
+        "authHome": auth_home,
+        "expectedAccountId": MANAGED_PENDING_TEST_ACCOUNT_ID,
+        "priorThreadLabel": null,
+        "priorThreadAccountId": null,
+    }))
+    .expect("serialize broker response");
+    let prepare_action = match prepare_behavior {
+        ManagedPendingPrepareBehavior::Block => "while :; do /bin/sleep 1; done".to_string(),
+        ManagedPendingPrepareBehavior::Ready => {
+            format!("printf '%s' {}", shell_single_quote(&ready_response))
+        }
+        ManagedPendingPrepareBehavior::RefuseOnceThenReady => {
+            let marker = shell_single_quote(&first_prepare_refused.display().to_string());
+            format!(
+                "if [ ! -e {marker} ]; then\n  : > {marker}\n  exit 23\nfi\nprintf '%s' {}",
+                shell_single_quote(&ready_response),
+            )
+        }
+        ManagedPendingPrepareBehavior::BlockThenRefuseOnceThenReady => {
+            let marker = shell_single_quote(&first_prepare_refused.display().to_string());
+            let release = shell_single_quote(&prepare_release.display().to_string());
+            format!(
+                "if [ ! -e {marker} ]; then\n  : > {marker}\n  while [ ! -e {release} ]; do /bin/sleep 0.01; done\n  exit 23\nfi\nprintf '%s' {}",
+                shell_single_quote(&ready_response),
+            )
+        }
+    };
+    let script = r#"#!/bin/sh
+body=$(/bin/cat)
+printf '%s\n' "$body" >> @REQUEST_LOG@
+operation=${body#*\"operation\":\"}
+operation=${operation%%\"*}
+case "$operation" in
+  prepare_turn)
+    : > @PREPARE_SEEN@
+    @PREPARE_ACTION@
+    ;;
+  activate_selection)
+    printf '%s' '{"protocolVersion":1,"status":"activated","selectionId":"managed-test-selection","label":"managed-test-account"}'
+    ;;
+  complete_turn)
+    printf '%s' '{"protocolVersion":1,"status":"completed","selectionId":"managed-test-selection","label":"managed-test-account"}'
+    ;;
+  cancel_selection)
+    printf '%s' '{"protocolVersion":1,"status":"cancelled","selectionId":"managed-test-selection","label":"managed-test-account","selectionState":"activated_retained","retainedLabel":"managed-test-account","retainedAccountId":"account-123"}'
+    ;;
+  cancel_turn)
+    thread_id=${body#*\"threadId\":\"}
+    thread_id=${thread_id%%\"*}
+    turn_id=${body#*\"turnId\":\"}
+    turn_id=${turn_id%%\"*}
+    printf '{"protocolVersion":1,"status":"turn_cancelled","threadId":"%s","turnId":"%s"}' "$thread_id" "$turn_id"
+    ;;
+  *)
+    exit 37
+    ;;
+esac
+"#
+    .replace("@REQUEST_LOG@", &shell_single_quote(&request_log.display().to_string()))
+    .replace("@PREPARE_SEEN@", &shell_single_quote(&prepare_seen.display().to_string()))
+    .replace("@PREPARE_ACTION@", &prepare_action);
+    std::fs::write(&broker, script).expect("write test broker");
+    std::fs::set_permissions(&broker, std::fs::Permissions::from_mode(0o700))
+        .expect("make test broker executable");
+    (broker, request_log, prepare_seen)
+}
+
+#[cfg(unix)]
+fn run_managed_pending_isolated_case(case: &str, prepare_behavior: ManagedPendingPrepareBehavior) {
+    let temp = tempfile::tempdir().expect("create isolated managed test directory");
+    let accounts_home = temp.path().join("accounts");
+    let auth_home = accounts_home.join("managed-test-account");
+    write_managed_pending_test_auth(&auth_home);
+    let (broker, request_log, prepare_seen) =
+        write_managed_pending_test_broker(&temp, &auth_home, prepare_behavior);
+
+    let output = std::process::Command::new(std::env::current_exe().expect("current test binary"))
+        .args([
+            "--exact",
+            "session::tests::managed_pending_admission_isolated_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("CODEX_TURN_AUTH_BROKER", &broker)
+        .env("CODEX_ACCOUNTS_HOME", &accounts_home)
+        .env_remove("CODEX_TURN_AUTH_MODE")
+        .env_remove("CODEX_TURN_AUTH_PINNED_LABEL")
+        .env_remove("CODEX_TURN_AUTH_INITIAL_LABEL")
+        .env("CODEX_TEST_PENDING_ADMISSION_CASE", case)
+        .env("CODEX_TEST_PENDING_AUTH_HOME", &auth_home)
+        .env("CODEX_TEST_PENDING_REQUEST_LOG", &request_log)
+        .env("CODEX_TEST_PENDING_PREPARE_SEEN", &prepare_seen)
+        // RegularTask's full debug-build sampling future needs more than the
+        // default worker stack in the selected-instructions wire case. Keeping
+        // the isolated harness uniform avoids a case-specific process branch.
+        .env("RUST_MIN_STACK", "33554432")
+        .output()
+        .expect("run isolated managed admission test");
+    assert!(
+        output.status.success(),
+        "isolated managed admission case {case} failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_pending_admission_interrupts_before_turn_start() {
+    run_managed_pending_isolated_case("interrupt", ManagedPendingPrepareBehavior::Block);
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_pending_admission_connection_close_cancels_before_turn_start() {
+    run_managed_pending_isolated_case("connection-close", ManagedPendingPrepareBehavior::Block);
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_pending_admission_connection_close_after_task_install_stays_pre_start() {
+    run_managed_pending_isolated_case(
+        "connection-close-after-install",
+        ManagedPendingPrepareBehavior::Ready,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_pending_admission_commit_precedes_abort_lifecycle() {
+    run_managed_pending_isolated_case(
+        "commit-then-interrupt",
+        ManagedPendingPrepareBehavior::Ready,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_pending_admission_retries_additional_context_after_broker_refusal() {
+    run_managed_pending_isolated_case(
+        "additional-context-retry",
+        ManagedPendingPrepareBehavior::RefuseOnceThenReady,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_pending_admission_retry_preserves_input_queued_before_refusal() {
+    run_managed_pending_isolated_case(
+        "queued-input-retry",
+        ManagedPendingPrepareBehavior::BlockThenRefuseOnceThenReady,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_pending_admission_settings_export_failure_stays_pre_start_and_retryable() {
+    run_managed_pending_isolated_case(
+        "settings-export-failure",
+        ManagedPendingPrepareBehavior::Ready,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_pending_admission_selected_instructions_reach_sampling_wire() {
+    run_managed_pending_isolated_case(
+        "selected-instructions-wire",
+        ManagedPendingPrepareBehavior::Ready,
+    );
+}
+
+#[tokio::test]
+async fn managed_admission_retry_replacement_preserves_queued_turn_input() {
+    let (session, _, _) = make_session_and_context_with_rx().await;
+    let queued = TurnInput::UserInput {
+        content: vec![UserInput::Text {
+            text: "queued while admission was pending".to_string(),
+            text_elements: Vec::new(),
+        }],
+        client_id: None,
+    };
+    let turn_state = {
+        let mut active = session.active_turn.lock().await;
+        let mut turn = ActiveTurn::default();
+        turn.preserve_for_managed_admission_retry = true;
+        let turn_state = Arc::clone(&turn.turn_state);
+        *active = Some(turn);
+        turn_state
+    };
+    session
+        .input_queue
+        .extend_pending_input_for_turn_state(turn_state.as_ref(), vec![queued.clone()])
+        .await;
+
+    // try_spawn_task performs this replacement cleanup before installing the
+    // retry admission. It must retain the taskless TurnState left by the
+    // refused/cancelled attempt.
+    session.abort_all_tasks(TurnAbortReason::Replaced).await;
+
+    let retained_turn_state = session
+        .active_turn
+        .lock()
+        .await
+        .as_ref()
+        .map(|turn| Arc::clone(&turn.turn_state))
+        .expect("retryable managed turn state must remain installed");
+    assert!(Arc::ptr_eq(&retained_turn_state, &turn_state));
+    assert_eq!(
+        session
+            .input_queue
+            .take_pending_input_for_turn_state(retained_turn_state.as_ref())
+            .await,
+        vec![queued],
+    );
+}
+
+#[cfg(unix)]
+async fn run_managed_pending_queued_input_retry(
+    session: &Arc<Session>,
+    first_turn_context: Arc<TurnContext>,
+    rx: &async_channel::Receiver<Event>,
+    request_log: &Path,
+    prepare_seen: &Path,
+) {
+    let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_session = Arc::clone(session);
+    let first_dispatch_calls = Arc::clone(&dispatch_calls);
+    let first = tokio::spawn(async move {
+        first_session
+            .try_spawn_task(
+                first_turn_context,
+                Vec::new(),
+                ManagedPendingProbeTask {
+                    dispatch_calls: first_dispatch_calls,
+                    captured_input: None,
+                },
+            )
+            .await
+    });
+    wait_for_managed_pending_file(prepare_seen).await;
+
+    let queued = TurnInput::UserInput {
+        content: vec![UserInput::Text {
+            text: "queued during managed admission".to_string(),
+            text_elements: Vec::new(),
+        }],
+        client_id: None,
+    };
+    let first_turn_state = session
+        .active_turn
+        .lock()
+        .await
+        .as_ref()
+        .map(|turn| Arc::clone(&turn.turn_state))
+        .expect("pending admission owns a turn state");
+    session
+        .input_queue
+        .extend_pending_input_for_turn_state(first_turn_state.as_ref(), vec![queued.clone()])
+        .await;
+    std::fs::write(
+        request_log
+            .parent()
+            .expect("request log parent")
+            .join("prepare-release"),
+        b"release",
+    )
+    .expect("release first prepare");
+
+    first
+        .await
+        .expect("first admission task should join")
+        .expect_err("first broker prepare should refuse");
+    assert_eq!(dispatch_calls.load(std::sync::atomic::Ordering::SeqCst), 0,);
+    let refused = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("broker refusal should emit an error")
+        .expect("event channel should remain open");
+    assert!(matches!(refused.msg, EventMsg::Error(_)));
+
+    let retry_context = session
+        .new_default_turn_with_sub_id("managed-queued-input-retry".to_string())
+        .await;
+    session
+        .try_spawn_task(
+            Arc::clone(&retry_context),
+            Vec::new(),
+            ManagedPendingProbeTask {
+                dispatch_calls: Arc::clone(&dispatch_calls),
+                captured_input: None,
+            },
+        )
+        .await
+        .expect("retry admission should commit");
+    let started = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("retry TurnStarted should be delivered")
+        .expect("event channel should remain open");
+    assert!(matches!(
+        started.msg,
+        EventMsg::TurnStarted(TurnStartedEvent { ref turn_id, .. })
+            if turn_id == &retry_context.sub_id
+    ));
+
+    let retry_turn_state = session
+        .active_turn
+        .lock()
+        .await
+        .as_ref()
+        .map(|turn| Arc::clone(&turn.turn_state))
+        .expect("retry RunningTask should remain active");
+    assert!(Arc::ptr_eq(&retry_turn_state, &first_turn_state));
+    assert_eq!(
+        session
+            .input_queue
+            .take_pending_input_for_turn_state(retry_turn_state.as_ref())
+            .await,
+        vec![queued],
+    );
+
+    session.interrupt_task().await;
+    let _ = recv_terminal_event(rx, TerminalEventKind::TurnAborted).await;
+    assert_eq!(
+        managed_pending_broker_operations(request_log),
+        vec![
+            "prepare_turn",
+            "cancel_turn",
+            "prepare_turn",
+            "activate_selection",
+            "complete_turn",
+        ],
+    );
+}
+
+#[cfg(unix)]
+async fn set_managed_pending_config_lock_export_dir(
+    session: &Arc<Session>,
+    export_dir: Option<&Path>,
+) {
+    let export_dir = export_dir.map(|path| {
+        codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path(path.to_path_buf())
+            .expect("absolute config-lock export path")
+    });
+    let mut state = session.state.lock().await;
+    Arc::make_mut(&mut state.session_configuration.original_config_do_not_use)
+        .config_lock_export_dir = export_dir;
+}
+
+#[cfg(unix)]
+async fn run_managed_settings_export_failure_retry(
+    session: &Arc<Session>,
+    first_turn_context: Arc<TurnContext>,
+    rx: &async_channel::Receiver<Event>,
+    request_log: &Path,
+) {
+    let export_blocker = request_log
+        .parent()
+        .expect("request log parent")
+        .join("config-lock-export-blocker");
+    std::fs::write(&export_blocker, b"not a directory").expect("create config-lock export blocker");
+    set_managed_pending_config_lock_export_dir(session, Some(&export_blocker)).await;
+
+    let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    session
+        .try_spawn_task(
+            first_turn_context,
+            Vec::new(),
+            ManagedPendingProbeTask {
+                dispatch_calls: Arc::clone(&dispatch_calls),
+                captured_input: None,
+            },
+        )
+        .await
+        .expect_err("config-lock export must fail before TurnStarted");
+    assert_eq!(
+        dispatch_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "failed settings persistence must not dispatch task/model work",
+    );
+    let error = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("settings export failure should emit an error")
+        .expect("event channel should remain open");
+    assert!(matches!(error.msg, EventMsg::Error(_)));
+    let failed_turn_state = {
+        let active = session.active_turn.lock().await;
+        let turn = active
+            .as_ref()
+            .expect("failed managed start should retain retry state");
+        assert!(turn.task.is_none());
+        assert!(turn.preserve_for_managed_admission_retry);
+        Arc::clone(&turn.turn_state)
+    };
+
+    let queued = TurnInput::UserInput {
+        content: vec![UserInput::Text {
+            text: "queued after selected-account settings failure".to_string(),
+            text_elements: Vec::new(),
+        }],
+        client_id: None,
+    };
+    session
+        .input_queue
+        .extend_pending_input_for_turn_state(failed_turn_state.as_ref(), vec![queued.clone()])
+        .await;
+    set_managed_pending_config_lock_export_dir(session, None).await;
+
+    let retry_context = session
+        .new_default_turn_with_sub_id("managed-settings-export-retry".to_string())
+        .await;
+    session
+        .try_spawn_task(
+            Arc::clone(&retry_context),
+            Vec::new(),
+            ManagedPendingProbeTask {
+                dispatch_calls: Arc::clone(&dispatch_calls),
+                captured_input: None,
+            },
+        )
+        .await
+        .expect("corrected settings export should retry");
+    let started = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("retry TurnStarted should be delivered")
+        .expect("event channel should remain open");
+    assert!(matches!(
+        started.msg,
+        EventMsg::TurnStarted(TurnStartedEvent { ref turn_id, .. })
+            if turn_id == &retry_context.sub_id
+    ));
+    let retry_turn_state = session
+        .active_turn
+        .lock()
+        .await
+        .as_ref()
+        .map(|turn| Arc::clone(&turn.turn_state))
+        .expect("retry RunningTask should remain active");
+    assert!(Arc::ptr_eq(&retry_turn_state, &failed_turn_state));
+    assert_eq!(
+        session
+            .input_queue
+            .take_pending_input_for_turn_state(retry_turn_state.as_ref())
+            .await,
+        vec![queued],
+    );
+
+    session.interrupt_task().await;
+    let _ = recv_terminal_event(rx, TerminalEventKind::TurnAborted).await;
+    assert_eq!(
+        managed_pending_broker_operations(request_log),
+        vec![
+            "prepare_turn",
+            "activate_selection",
+            "complete_turn",
+            "prepare_turn",
+            "activate_selection",
+            "complete_turn",
+        ],
+    );
+}
+
+#[cfg(unix)]
+fn managed_pending_test_io(
+    session: &Arc<Session>,
+) -> (SessionIo, async_channel::Receiver<Submission>) {
+    let (tx_sub, rx_sub) = async_channel::bounded(1);
+    let (_tx_event, rx_event) = async_channel::unbounded();
+    (
+        SessionIo {
+            tx_sub,
+            rx_event,
+            agent_status: watch::channel(AgentStatus::PendingInit).1,
+            session_loop_termination: completed_session_loop_termination(),
+            pending_admission_registry: Arc::clone(&session.pending_admission_registry),
+        },
+        rx_sub,
+    )
+}
+
+#[cfg(unix)]
+async fn wait_for_managed_pending_file(path: &Path) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if path.exists() {
+                return;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {}", path.display()));
+}
+
+#[cfg(unix)]
+fn managed_pending_broker_operations(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .expect("read broker request log")
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .expect("parse broker request")
+                .get("operation")
+                .and_then(serde_json::Value::as_str)
+                .expect("broker operation")
+                .to_string()
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+async fn run_managed_pending_additional_context_retry(
+    session: &Arc<Session>,
+    first_turn_context: Arc<TurnContext>,
+    rx: &async_channel::Receiver<Event>,
+    request_log: &Path,
+) {
+    let resumed_reasoning = ResponseItem::Reasoning {
+        id: None,
+        summary: Vec::new(),
+        content: None,
+        encrypted_content: Some("encrypted-before-managed-process-start".to_string()),
+        internal_chat_message_metadata_passthrough: None,
+    };
+    {
+        let mut state = session.state.lock().await;
+        state.record_items(
+            [&resumed_reasoning],
+            codex_utils_output_truncation::TruncationPolicy::Bytes(4096),
+        );
+        state.arm_resumed_encrypted_reasoning_sanitization();
+    }
+    assert!(
+        session
+            .resumed_encrypted_reasoning_requires_sanitization()
+            .await
+    );
+    let context = std::collections::BTreeMap::from([(
+        "workspace".to_string(),
+        codex_protocol::protocol::AdditionalContextEntry {
+            value: "managed-retry-context".to_string(),
+            kind: codex_protocol::protocol::AdditionalContextKind::Application,
+        },
+    )]);
+    let expected_retry_input = {
+        let state = session.state.lock().await;
+        state
+            .additional_context
+            .preview(&context)
+            .into_iter()
+            .map(ResponseItem::from)
+            .map(TurnInput::ResponseItem)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(expected_retry_input.len(), 1);
+
+    let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_result = session
+        .start_task(
+            first_turn_context,
+            vec![TurnInput::AdditionalContext(context.clone())],
+            ManagedPendingProbeTask {
+                dispatch_calls: Arc::clone(&dispatch_calls),
+                captured_input: None,
+            },
+            crate::tasks::MailboxParentProvenance::Ignore,
+        )
+        .await;
+    first_result.expect_err("the first broker prepare should be refused");
+    assert!(
+        session
+            .resumed_encrypted_reasoning_requires_sanitization()
+            .await,
+        "tentative broker refusal must preserve the resume scrub",
+    );
+    assert_eq!(
+        dispatch_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "broker refusal must not reach task/model dispatch",
+    );
+    assert_eq!(
+        {
+            let state = session.state.lock().await;
+            state
+                .additional_context
+                .preview(&context)
+                .into_iter()
+                .map(ResponseItem::from)
+                .map(TurnInput::ResponseItem)
+                .collect::<Vec<_>>()
+        },
+        expected_retry_input,
+        "broker refusal must leave the idle context delta available for retry",
+    );
+    let refused = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("broker refusal should emit an error")
+        .expect("event channel should remain open");
+    assert!(
+        matches!(refused.msg, EventMsg::Error(_)),
+        "broker refusal emitted an unexpected event: {:?}",
+        refused.msg,
+    );
+
+    let retry_turn_context = session
+        .new_default_turn_with_sub_id("managed-additional-context-retry".to_string())
+        .await;
+    let (captured_input_tx, captured_input_rx) = async_channel::bounded(1);
+    session
+        .start_task(
+            Arc::clone(&retry_turn_context),
+            vec![TurnInput::AdditionalContext(context.clone())],
+            ManagedPendingProbeTask {
+                dispatch_calls: Arc::clone(&dispatch_calls),
+                captured_input: Some(captured_input_tx),
+            },
+            crate::tasks::MailboxParentProvenance::Ignore,
+        )
+        .await
+        .expect("the retry should commit with the broker-selected account");
+    assert!(
+        !session
+            .resumed_encrypted_reasoning_requires_sanitization()
+            .await,
+        "durable managed start must consume the resume scrub exactly once",
+    );
+
+    let started = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("retry TurnStarted should be delivered")
+        .expect("event channel should remain open");
+    assert!(matches!(
+        started.msg,
+        EventMsg::TurnStarted(TurnStartedEvent { ref turn_id, .. })
+            if turn_id == &retry_turn_context.sub_id
+    ));
+    let captured_input = timeout(Duration::from_secs(2), captured_input_rx.recv())
+        .await
+        .expect("the committed task should receive its input")
+        .expect("captured input channel should remain open");
+    assert_eq!(captured_input, expected_retry_input);
+    assert!(
+        captured_input
+            .iter()
+            .all(|item| !matches!(item, TurnInput::AdditionalContext(_))),
+        "committed task must receive rendered context, not the transaction marker",
+    );
+    assert_eq!(
+        dispatch_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the retried context should reach exactly one task dispatch",
+    );
+    assert!(
+        session
+            .state
+            .lock()
+            .await
+            .additional_context
+            .preview(&context)
+            .is_empty(),
+        "successful retry should commit the context snapshot exactly once",
+    );
+
+    session.interrupt_task().await;
+    let aborted = recv_terminal_event(rx, TerminalEventKind::TurnAborted).await;
+    assert!(matches!(
+        aborted.msg,
+        EventMsg::TurnAborted(TurnAbortedEvent { ref turn_id, .. })
+            if turn_id.as_deref() == Some(retry_turn_context.sub_id.as_str())
+    ));
+    assert_eq!(
+        managed_pending_broker_operations(request_log),
+        vec![
+            "prepare_turn",
+            "cancel_turn",
+            "prepare_turn",
+            "activate_selection",
+            "complete_turn",
+        ],
+    );
+}
+
+#[cfg(unix)]
+async fn run_managed_selected_instructions_wire() {
+    use codex_protocol::openai_models::ModelMessages;
+
+    const LAUNCH_INSTRUCTIONS: &str = "launch account A model instructions";
+    const SELECTED_INSTRUCTIONS: &str = "selected account B model instructions";
+
+    let server = wiremock::MockServer::start().await;
+    let base_url = format!("{}/v1", server.uri());
+    let (session, mut launch_context, rx) =
+        Box::pin(make_session_and_context_with_auth_and_config_and_rx(
+            CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+            Vec::new(),
+            move |config| {
+                config.model = None;
+                config.model_provider.base_url = Some(base_url);
+                config.model_provider.supports_websockets = false;
+            },
+        ))
+        .await;
+
+    {
+        let mut state = session.state.lock().await;
+        state.session_configuration.configured_model = None;
+        state.session_configuration.allow_provider_model_fallback = false;
+        state.session_configuration.base_instructions_source = BaseInstructionsSource::Model;
+        state.session_configuration.base_instructions = LAUNCH_INSTRUCTIONS.to_string();
+    }
+    {
+        let launch_context = Arc::get_mut(&mut launch_context)
+            .expect("launch context should be uniquely owned before managed admission");
+        launch_context.model_is_task_override = false;
+        launch_context.base_instructions = BaseInstructions {
+            text: LAUNCH_INSTRUCTIONS.to_string(),
+        };
+        launch_context.base_instructions_is_model_derived = true;
+    }
+
+    // Keep the slug stable to prove the selected account's metadata, rather
+    // than a model-name change, replaces the launch prompt.
+    let mut selected_model = launch_context.model_info.clone();
+    selected_model.priority = i32::MIN;
+    selected_model.visibility = codex_protocol::openai_models::ModelVisibility::List;
+    selected_model.supported_in_api = true;
+    selected_model.used_fallback_model_metadata = false;
+    selected_model.model_messages = Some(ModelMessages {
+        instructions_template: Some(SELECTED_INSTRUCTIONS.to_string()),
+        instructions_variables: None,
+        approvals: None,
+        collaboration_modes: None,
+        auto_review: None,
+        permissions: None,
+        token_budget: None,
+    });
+    let models = core_test_support::responses::mount_models_once(
+        &server,
+        codex_protocol::openai_models::ModelsResponse {
+            models: vec![selected_model],
+        },
+    )
+    .await;
+    let response = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("managed-selected-base-response"),
+            ev_completed("managed-selected-base-response"),
+        ]),
+    )
+    .await;
+
+    Box::pin(session.start_task(
+        launch_context,
+        vec![TurnInput::UserInput {
+            content: vec![UserInput::Text {
+                text: "sample after broker selection".to_string(),
+                text_elements: Vec::new(),
+            }],
+            client_id: None,
+        }],
+        crate::tasks::RegularTask::new(),
+        crate::tasks::MailboxParentProvenance::Ignore,
+    ))
+    .await
+    .expect("managed broker admission should start the selected-account turn");
+    let terminal = recv_terminal_event(&rx, TerminalEventKind::TurnComplete).await;
+    assert!(matches!(terminal.msg, EventMsg::TurnComplete(_)));
+
+    let request = response.single_request();
+    assert_eq!(request.instructions_text(), SELECTED_INSTRUCTIONS);
+    assert!(!request.instructions_text().contains(LAUNCH_INSTRUCTIONS));
+    assert_eq!(
+        request.header("authorization").as_deref(),
+        Some("Bearer test-access-token")
+    );
+    assert_eq!(
+        request.header("chatgpt-account-id").as_deref(),
+        Some(MANAGED_PENDING_TEST_ACCOUNT_ID)
+    );
+    assert!(
+        !models.requests().is_empty(),
+        "managed admission should refresh the selected account's model catalog"
+    );
+}
+
+#[cfg(unix)]
+#[ignore = "runs only in an isolated child process with managed-auth environment"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_pending_admission_isolated_child() {
+    let case = std::env::var("CODEX_TEST_PENDING_ADMISSION_CASE").expect("isolated test case");
+    let auth_home = PathBuf::from(
+        std::env::var_os("CODEX_TEST_PENDING_AUTH_HOME").expect("isolated auth home"),
+    );
+    let request_log = PathBuf::from(
+        std::env::var_os("CODEX_TEST_PENDING_REQUEST_LOG").expect("isolated request log"),
+    );
+    let prepare_seen = PathBuf::from(
+        std::env::var_os("CODEX_TEST_PENDING_PREPARE_SEEN").expect("isolated prepare marker"),
+    );
+
+    if case == "selected-instructions-wire" {
+        run_managed_selected_instructions_wire().await;
+        return;
+    }
+
+    let (mut session, turn_context, rx) = make_session_and_context_with_rx().await;
+    if matches!(
+        case.as_str(),
+        "commit-then-interrupt"
+            | "connection-close-after-install"
+            | "additional-context-retry"
+            | "queued-input-retry"
+            | "settings-export-failure"
+    ) {
+        let auth_manager = AuthManager::shared(
+            auth_home,
+            /*enable_codex_api_key_env*/ false,
+            codex_login::AuthCredentialsStoreMode::File,
+            /*forced_chatgpt_workspace_id*/ None,
+            /*chatgpt_base_url*/ None,
+            codex_login::AuthKeyringBackendKind::default(),
+            codex_login::test_support::transport_default_auth_route_config(),
+        )
+        .await;
+        assert_eq!(
+            auth_manager
+                .auth()
+                .await
+                .and_then(|auth| auth.get_account_id())
+                .as_deref(),
+            Some(MANAGED_PENDING_TEST_ACCOUNT_ID),
+        );
+        Arc::get_mut(&mut session)
+            .expect("test session should be uniquely owned")
+            .services
+            .auth_manager = auth_manager;
+        session
+            .state
+            .lock()
+            .await
+            .bind_account_identity(MANAGED_PENDING_TEST_ACCOUNT_ID.to_string());
+        let generation = session.mcp_refresh.account_runtime_generation();
+        session.mcp_refresh.publish_account_runtime_through(
+            MANAGED_PENDING_TEST_ACCOUNT_ID.to_string(),
+            generation,
+            session
+                .services
+                .plugins_manager
+                .effective_plugins_generation(),
+        );
+    }
+
+    let post_install_latch = if case == "connection-close-after-install" {
+        session
+            .services
+            .thread_extension_data
+            .insert(crate::tasks::ManagedPostInstallStartLatch::default());
+        Some(
+            session
+                .services
+                .thread_extension_data
+                .get::<crate::tasks::ManagedPostInstallStartLatch>()
+                .expect("managed post-install start latch"),
+        )
+    } else {
+        None
+    };
+
+    if case == "additional-context-retry" {
+        run_managed_pending_additional_context_retry(&session, turn_context, &rx, &request_log)
+            .await;
+        return;
+    }
+    if case == "queued-input-retry" {
+        run_managed_pending_queued_input_retry(
+            &session,
+            turn_context,
+            &rx,
+            &request_log,
+            &prepare_seen,
+        )
+        .await;
+        return;
+    }
+    if case == "settings-export-failure" {
+        run_managed_settings_export_failure_retry(&session, turn_context, &rx, &request_log).await;
+        return;
+    }
+
+    let dispatch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let start_session = Arc::clone(&session);
+    let start_context = Arc::clone(&turn_context);
+    let task_dispatch_calls = Arc::clone(&dispatch_calls);
+    let start = tokio::spawn(async move {
+        start_session
+            .start_task(
+                start_context,
+                Vec::new(),
+                ManagedPendingProbeTask {
+                    dispatch_calls: task_dispatch_calls,
+                    captured_input: None,
+                },
+                crate::tasks::MailboxParentProvenance::Ignore,
+            )
+            .await
+    });
+
+    wait_for_managed_pending_file(&prepare_seen).await;
+    match case.as_str() {
+        "interrupt" => {
+            let (io, rx_sub) = managed_pending_test_io(&session);
+            io.submit(Op::Interrupt)
+                .await
+                .expect("interrupt submission should be accepted");
+            assert!(matches!(
+                rx_sub.recv().await.expect("interrupt submission"),
+                Submission {
+                    op: Op::Interrupt,
+                    ..
+                }
+            ));
+            drop(io);
+        }
+        "connection-close" => {
+            let (io, _rx_sub) = managed_pending_test_io(&session);
+            drop(io);
+        }
+        "connection-close-after-install" => {
+            let latch = post_install_latch
+                .as_ref()
+                .expect("post-install connection-close case latch");
+            latch.wait_until_reached().await;
+            let (io, _rx_sub) = managed_pending_test_io(&session);
+            drop(io);
+            let close_session = Arc::clone(&session);
+            let close = tokio::spawn(async move {
+                close_session.cancel_pending_turn_admission_and_wait().await
+            });
+            latch.release();
+            assert!(
+                timeout(Duration::from_secs(5), close)
+                    .await
+                    .expect("connection-close cleanup should finish")
+                    .expect("connection-close cleanup should not panic"),
+                "connection close must own the post-install starting admission",
+            );
+        }
+        "commit-then-interrupt" => {}
+        other => panic!("unknown isolated managed admission case {other}"),
+    }
+
+    let start_result = timeout(Duration::from_secs(10), start)
+        .await
+        .expect("turn admission should finish")
+        .expect("turn admission task should not panic");
+    if case == "commit-then-interrupt" {
+        start_result.expect("managed turn should commit");
+        let started = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("turn started should be delivered")
+            .expect("event channel should remain open");
+        assert!(matches!(
+            started.msg,
+            EventMsg::TurnStarted(TurnStartedEvent { ref turn_id, .. })
+                if turn_id == &turn_context.sub_id
+        ));
+        timeout(Duration::from_secs(2), async {
+            while dispatch_calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("committed task should enter its dispatch region");
+
+        session.interrupt_task().await;
+        let aborted = recv_terminal_event(&rx, TerminalEventKind::TurnAborted).await;
+        assert!(matches!(
+            aborted.msg,
+            EventMsg::TurnAborted(TurnAbortedEvent { ref turn_id, .. })
+                if turn_id.as_deref() == Some(turn_context.sub_id.as_str())
+        ));
+        assert_eq!(dispatch_calls.load(std::sync::atomic::Ordering::SeqCst), 1,);
+        assert_eq!(
+            managed_pending_broker_operations(&request_log),
+            vec!["prepare_turn", "activate_selection", "complete_turn"],
+        );
+    } else {
+        let err = start_result.expect_err("pre-start cancellation must abort admission");
+        assert!(matches!(err.details(), CodexErrorDetails::TurnAborted));
+        assert_eq!(
+            dispatch_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a cancelled admission must not reach model dispatch",
+        );
+        let mut emitted = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            emitted.push(event.msg);
+        }
+        assert!(
+            emitted
+                .iter()
+                .all(|event| !matches!(event, EventMsg::TurnStarted(_))),
+            "pre-start cancellation emitted TurnStarted: {emitted:?}",
+        );
+        let expected_operations = if case == "connection-close-after-install" {
+            vec!["prepare_turn", "activate_selection", "complete_turn"]
+        } else {
+            vec!["prepare_turn", "cancel_turn"]
+        };
+        assert_eq!(
+            managed_pending_broker_operations(&request_log),
+            expected_operations,
+        );
+        if case == "connection-close-after-install" {
+            {
+                let active = session.active_turn.lock().await;
+                let retained = active
+                    .as_ref()
+                    .expect("pre-start close retains retryable turn state");
+                assert!(retained.task.is_none());
+                assert!(retained.pending_admission.is_none());
+                assert!(retained.preserve_for_managed_admission_retry);
+            }
+            let epoch = timeout(
+                Duration::from_secs(2),
+                session.services.auth_manager.acquire_auth_epoch_write(),
+            )
+            .await
+            .expect("pre-start close must release the managed account epoch lease");
+            drop(epoch);
+        }
+    }
 }

@@ -25,6 +25,20 @@ use tracing::instrument;
 
 pub(crate) type ShellSnapshotTask = Shared<BoxFuture<'static, Option<Arc<ShellSnapshotFile>>>>;
 
+#[derive(Clone, Debug)]
+pub(crate) struct ManagedAccountSettings {
+    pub(crate) session_configuration_revision: u64,
+    pub(crate) configured_model: Option<String>,
+    pub(crate) allow_provider_model_fallback: bool,
+    pub(crate) effective_model: String,
+    pub(crate) effective_service_tier: Option<String>,
+    pub(crate) model_base_instructions: Option<String>,
+    /// Selected-model defaults used only to validate/export a config lock.
+    /// Runtime provenance continues to use the original unmaterialized config
+    /// so a later account can recompute its own defaults.
+    pub(crate) config_lock_resolved_config: Arc<Config>,
+}
+
 /// Effective per-environment config; fields move here as executor config is migrated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EnvironmentConfig {
@@ -132,6 +146,22 @@ pub struct TurnContext {
     pub config: Arc<Config>,
     pub(crate) auth_manager: Option<Arc<AuthManager>>,
     pub(crate) model_info: ModelInfo,
+    /// Base prompt resolved for this exact task model. Managed turns replace
+    /// model-derived instructions under the selected account epoch.
+    pub(crate) base_instructions: BaseInstructions,
+    pub(crate) base_instructions_is_model_derived: bool,
+    /// Whether this task deliberately selected a model independently of the
+    /// session's explicit-or-default model (reviews and `with_model`).
+    pub(crate) model_is_task_override: bool,
+    /// Session-level model/default correction staged by managed refresh and
+    /// committed only after broker admission succeeds.
+    pub(crate) managed_account_settings: Option<ManagedAccountSettings>,
+    /// User/session tier before model-capability filtering.
+    pub(crate) configured_service_tier: Option<String>,
+    /// Turn-level effort requested before filtering against the selected
+    /// model. This must survive account and task-model changes so a temporary
+    /// clamp for one catalog does not become a new explicit preference.
+    pub(crate) configured_reasoning_effort: Option<ReasoningEffortConfig>,
     pub(crate) session_telemetry: SessionTelemetry,
     pub(crate) provider: SharedModelProvider,
     pub(crate) reasoning_effort: Option<ReasoningEffortConfig>,
@@ -153,6 +183,9 @@ pub struct TurnContext {
     pub(crate) mode: ModeKind,
     pub(crate) collaboration_mode_developer_instructions: Option<String>,
     pub(crate) multi_agent_version: MultiAgentVersion,
+    /// Whether this task deliberately replaced the session's multi-agent
+    /// runtime selection (reviews, for example, always disable it).
+    pub(crate) multi_agent_version_is_task_override: bool,
     pub(crate) personality: Option<Personality>,
     pub(crate) network: Option<NetworkProxy>,
     pub(crate) windows_sandbox_level: WindowsSandboxLevel,
@@ -168,9 +201,18 @@ pub struct TurnContext {
     pub(crate) model_verification_emitted: AtomicBool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TurnMultiAgentRuntime {
     ResolveAndStore,
     Preview,
+}
+
+fn turn_multi_agent_runtime_for_new_context(managed_turn_auth: bool) -> TurnMultiAgentRuntime {
+    if managed_turn_auth {
+        TurnMultiAgentRuntime::Preview
+    } else {
+        TurnMultiAgentRuntime::ResolveAndStore
+    }
 }
 
 impl TurnContext {
@@ -270,23 +312,39 @@ impl TurnContext {
             .iter()
             .map(|preset| preset.effort.clone())
             .collect::<Vec<_>>();
-        let reasoning_effort = if let Some(current_reasoning_effort) = self.reasoning_effort.clone()
-        {
-            if supported_reasoning_levels.contains(&current_reasoning_effort) {
-                Some(current_reasoning_effort)
+        let reasoning_effort =
+            if let Some(configured_reasoning_effort) = self.configured_reasoning_effort.clone() {
+                if supported_reasoning_levels.contains(&configured_reasoning_effort) {
+                    Some(configured_reasoning_effort)
+                } else {
+                    supported_reasoning_levels
+                        .get(supported_reasoning_levels.len().saturating_sub(1) / 2)
+                        .cloned()
+                        .or_else(|| model_info.default_reasoning_level.clone())
+                }
             } else {
                 supported_reasoning_levels
                     .get(supported_reasoning_levels.len().saturating_sub(1) / 2)
                     .cloned()
                     .or_else(|| model_info.default_reasoning_level.clone())
+            };
+        config.model_reasoning_effort = reasoning_effort.clone();
+        config.service_tier = get_service_tier(
+            self.configured_service_tier.clone(),
+            config.features.enabled(Feature::FastMode),
+            &model_info,
+        );
+        let reasoning_summary = config
+            .model_reasoning_summary
+            .unwrap_or(model_info.default_reasoning_summary);
+
+        let base_instructions = if self.base_instructions_is_model_derived {
+            BaseInstructions {
+                text: model_info.get_model_instructions(self.personality),
             }
         } else {
-            supported_reasoning_levels
-                .get(supported_reasoning_levels.len().saturating_sub(1) / 2)
-                .cloned()
-                .or_else(|| model_info.default_reasoning_level.clone())
+            self.base_instructions.clone()
         };
-        config.model_reasoning_effort = reasoning_effort.clone();
 
         let available_models = models_manager
             .list_models(
@@ -303,13 +361,19 @@ impl TurnContext {
             config: Arc::new(config),
             auth_manager: self.auth_manager.clone(),
             model_info: model_info.clone(),
+            base_instructions,
+            base_instructions_is_model_derived: self.base_instructions_is_model_derived,
+            model_is_task_override: true,
+            managed_account_settings: self.managed_account_settings.clone(),
+            configured_service_tier: self.configured_service_tier.clone(),
+            configured_reasoning_effort: self.configured_reasoning_effort.clone(),
             session_telemetry: self
                 .session_telemetry
                 .clone()
                 .with_model(model.as_str(), model_info.slug.as_str()),
             provider: self.provider.clone(),
             reasoning_effort,
-            reasoning_summary: self.reasoning_summary,
+            reasoning_summary,
             session_source: self.session_source.clone(),
             history_mode: self.history_mode,
             parent_thread_id: self.parent_thread_id,
@@ -326,6 +390,7 @@ impl TurnContext {
                 .collaboration_mode_developer_instructions
                 .clone(),
             multi_agent_version: self.multi_agent_version,
+            multi_agent_version_is_task_override: self.multi_agent_version_is_task_override,
             personality: self.personality,
             network: self.network.clone(),
             windows_sandbox_level: self.windows_sandbox_level,
@@ -464,7 +529,7 @@ impl Session {
         per_turn_config.model_reasoning_effort =
             session_configuration.collaboration_mode.reasoning_effort();
         per_turn_config.model_reasoning_summary = session_configuration.model_reasoning_summary;
-        per_turn_config.service_tier = session_configuration.service_tier.clone();
+        per_turn_config.service_tier = session_configuration.configured_service_tier.clone();
         per_turn_config.personality = session_configuration.personality;
         per_turn_config.approvals_reviewer = session_configuration.approvals_reviewer;
         session_configuration
@@ -548,6 +613,11 @@ impl Session {
             &model_info,
         );
         let permission_profile = per_turn_config.permissions.effective_permission_profile();
+        let base_instructions = BaseInstructions {
+            text: session_configuration.base_instructions.clone(),
+        };
+        let base_instructions_is_model_derived =
+            session_configuration.base_instructions_source == BaseInstructionsSource::Model;
         let per_turn_config = Arc::new(per_turn_config);
         let turn_metadata_state = Arc::new(TurnMetadataState::new(
             session_id.to_string(),
@@ -573,6 +643,12 @@ impl Session {
             config: per_turn_config,
             auth_manager,
             model_info,
+            base_instructions,
+            base_instructions_is_model_derived,
+            model_is_task_override: false,
+            managed_account_settings: None,
+            configured_service_tier: session_configuration.configured_service_tier.clone(),
+            configured_reasoning_effort: reasoning_effort.clone(),
             session_telemetry: session_telemetry_for_context,
             provider,
             reasoning_effort,
@@ -594,6 +670,7 @@ impl Session {
                 .developer_instructions
                 .clone(),
             multi_agent_version,
+            multi_agent_version_is_task_override: false,
             personality: session_configuration.personality,
             network,
             windows_sandbox_level: session_configuration.windows_sandbox_level,
@@ -703,11 +780,18 @@ impl Session {
         session_configuration: SessionConfiguration,
         final_output_json_schema: Option<Option<Value>>,
     ) -> Arc<TurnContext> {
+        // Managed auth has not selected an account yet. A model catalog read
+        // may describe the launch account, so do not freeze its multi-agent
+        // default into the session until admission refreshes this context
+        // under the selected account epoch.
+        let multi_agent_runtime = turn_multi_agent_runtime_for_new_context(
+            crate::turn_auth::managed_turn_auth_configured(),
+        );
         self.new_turn_context_from_configuration(
             sub_id,
             session_configuration,
             final_output_json_schema,
-            TurnMultiAgentRuntime::ResolveAndStore,
+            multi_agent_runtime,
             self.git_enrichment_policy,
         )
         .await
@@ -891,6 +975,263 @@ impl Session {
         .await
     }
 
+    /// Refreshes account-scoped snapshots after a managed auth identity change
+    /// while preserving every task-specific setting and turn-lifecycle state.
+    /// The account epoch read lease is already held by the caller, so these
+    /// snapshots cannot race another identity switch.
+    pub(crate) async fn refresh_account_scoped_turn_context(
+        &self,
+        turn_context: Arc<TurnContext>,
+    ) -> Arc<TurnContext> {
+        let session_configuration = {
+            let state = self.state.lock().await;
+            state.session_configuration.clone()
+        };
+        let selected_session_model = self
+            .services
+            .models_manager
+            .get_default_model(
+                &session_configuration.configured_model,
+                session_configuration.allow_provider_model_fallback,
+                RefreshStrategy::Offline,
+                session_configuration
+                    .original_config_do_not_use
+                    .http_client_factory(),
+            )
+            .await;
+        let requested_model = if turn_context.model_is_task_override {
+            turn_context.model_info.slug.clone()
+        } else {
+            selected_session_model.clone()
+        };
+        let mut config = (*turn_context.config).clone();
+        let session_config = Self::build_per_turn_config(
+            &session_configuration,
+            #[allow(deprecated)]
+            turn_context.cwd.clone(),
+        );
+
+        // The old context was assembled before the account epoch was held.
+        // Preserve task-local restrictions and overrides by starting from it,
+        // but discard fields that may contain model-catalog defaults from the
+        // previously active identity.
+        config.model = Some(requested_model.clone());
+        let mut old_default_config = session_config.clone();
+        old_default_config.features = config.features.clone();
+        super::token_budget::apply_model_defaults(
+            &mut old_default_config,
+            &turn_context.model_info,
+        );
+        let task_token_budget_override = (config.token_budget != old_default_config.token_budget)
+            .then(|| config.token_budget.clone());
+        config.token_budget =
+            task_token_budget_override.unwrap_or(session_config.token_budget.clone());
+        let configured_reasoning_effort = turn_context.configured_reasoning_effort.clone();
+        let old_default_reasoning_summary = session_config
+            .model_reasoning_summary
+            .unwrap_or(turn_context.model_info.default_reasoning_summary);
+        let task_reasoning_summary_override =
+            if config.model_reasoning_summary != session_config.model_reasoning_summary {
+                Some(config.model_reasoning_summary)
+            } else {
+                (turn_context.reasoning_summary != old_default_reasoning_summary)
+                    .then_some(Some(turn_context.reasoning_summary))
+            };
+        config.model_reasoning_summary =
+            task_reasoning_summary_override.unwrap_or(session_config.model_reasoning_summary);
+
+        let configured_service_tier = session_configuration.configured_service_tier.clone();
+        config.service_tier = configured_service_tier.clone();
+
+        let model_info = self
+            .services
+            .models_manager
+            .get_model_info(requested_model.as_str(), &config.to_models_manager_config())
+            .await;
+        let selected_session_model_info = if selected_session_model == requested_model {
+            model_info.clone()
+        } else {
+            self.services
+                .models_manager
+                .get_model_info(
+                    selected_session_model.as_str(),
+                    &session_config.to_models_manager_config(),
+                )
+                .await
+        };
+        self.services
+            .thread_extension_data
+            .insert(model_info.clone());
+
+        super::token_budget::apply_model_defaults(&mut config, &model_info);
+        config.service_tier = get_service_tier(
+            configured_service_tier,
+            config.features.enabled(Feature::FastMode),
+            &model_info,
+        );
+        let mut reasoning_effort = configured_reasoning_effort.clone();
+        if let Some(effort) = reasoning_effort.as_ref()
+            && !model_info.used_fallback_model_metadata
+            && !model_info
+                .supported_reasoning_levels
+                .iter()
+                .any(|preset| &preset.effort == effort)
+        {
+            let supported = &model_info.supported_reasoning_levels;
+            reasoning_effort = supported
+                .get(supported.len().saturating_sub(1) / 2)
+                .map(|preset| preset.effort.clone())
+                .or_else(|| model_info.default_reasoning_level.clone());
+        }
+        config.model_reasoning_effort = reasoning_effort.clone();
+        let reasoning_summary = config
+            .model_reasoning_summary
+            .unwrap_or(model_info.default_reasoning_summary);
+        let multi_agent_version = if turn_context.multi_agent_version_is_task_override {
+            turn_context.multi_agent_version
+        } else {
+            self.resolve_multi_agent_version_for_model(&model_info, &config)
+        };
+        let base_instructions = BaseInstructions {
+            text: match session_configuration.base_instructions_source {
+                BaseInstructionsSource::Model => {
+                    model_info.get_model_instructions(turn_context.personality)
+                }
+                BaseInstructionsSource::Config | BaseInstructionsSource::History => {
+                    session_configuration.base_instructions.clone()
+                }
+            },
+        };
+        let selected_session_base_instructions = (session_configuration.base_instructions_source
+            == BaseInstructionsSource::Model)
+            .then(|| {
+                selected_session_model_info
+                    .get_model_instructions(session_configuration.personality)
+            });
+        let selected_session_service_tier = get_service_tier(
+            session_configuration.configured_service_tier.clone(),
+            session_config.features.enabled(Feature::FastMode),
+            &selected_session_model_info,
+        );
+        let mut config_lock_resolved_config =
+            (*session_configuration.original_config_do_not_use).clone();
+        config_lock_resolved_config.model = Some(selected_session_model.clone());
+        config_lock_resolved_config.service_tier = selected_session_service_tier.clone();
+        if config_lock_resolved_config.config_lock_save_fields_resolved_from_model_catalog {
+            super::token_budget::apply_model_defaults(
+                &mut config_lock_resolved_config,
+                &selected_session_model_info,
+            );
+        }
+        let managed_account_settings = Some(ManagedAccountSettings {
+            session_configuration_revision: session_configuration.settings_revision,
+            configured_model: session_configuration.configured_model.clone(),
+            allow_provider_model_fallback: session_configuration.allow_provider_model_fallback,
+            effective_model: selected_session_model.clone(),
+            effective_service_tier: selected_session_service_tier,
+            model_base_instructions: selected_session_base_instructions,
+            config_lock_resolved_config: Arc::new(config_lock_resolved_config),
+        });
+        let config = Arc::new(config);
+
+        let plugins_input = config.plugins_config_input();
+        let plugin_outcome = self
+            .services
+            .plugins_manager
+            .plugins_for_config(&plugins_input)
+            .await;
+        let trusted_plugin_roots = TrustedPluginRoots::from_plugin_load_outcome(
+            &plugin_outcome,
+            config.codex_home.as_path(),
+        );
+        let effective_skill_roots = plugin_outcome.effective_plugin_skill_roots();
+        let plugin_skill_snapshots = self
+            .services
+            .plugins_manager
+            .plugin_skill_snapshots_for_config(&plugins_input);
+        let skills_input = skills_load_input_from_config(config.as_ref(), effective_skill_roots)
+            .with_plugin_skill_snapshots(plugin_skill_snapshots);
+        let fs = turn_context
+            .environments
+            .primary()
+            .map(|turn_environment| turn_environment.environment.get_filesystem());
+        let skills_snapshot = self
+            .services
+            .skills_service
+            .snapshot_for_config(&skills_input, fs)
+            .await;
+        turn_context.extension_data.insert(skills_snapshot);
+        turn_context.extension_data.insert(trusted_plugin_roots);
+
+        let available_models = self
+            .services
+            .models_manager
+            .try_list_models()
+            .unwrap_or_default();
+        let session_telemetry = turn_context
+            .session_telemetry
+            .clone()
+            .with_model(requested_model.as_str(), model_info.slug.as_str());
+        Arc::new(TurnContext {
+            sub_id: turn_context.sub_id.clone(),
+            trace_id: turn_context.trace_id.clone(),
+            realtime_active: turn_context.realtime_active,
+            code_mode_available: turn_context.code_mode_available,
+            config,
+            auth_manager: turn_context.auth_manager.clone(),
+            model_info,
+            base_instructions,
+            base_instructions_is_model_derived: session_configuration.base_instructions_source
+                == BaseInstructionsSource::Model,
+            model_is_task_override: turn_context.model_is_task_override,
+            managed_account_settings,
+            configured_service_tier: session_configuration.configured_service_tier.clone(),
+            configured_reasoning_effort,
+            session_telemetry,
+            provider: session_configuration.provider.clone(),
+            reasoning_effort,
+            reasoning_summary,
+            session_source: turn_context.session_source.clone(),
+            history_mode: turn_context.history_mode,
+            parent_thread_id: turn_context.parent_thread_id,
+            originator: turn_context.originator.clone(),
+            environments: turn_context.environments.clone(),
+            #[allow(deprecated)]
+            cwd: turn_context.cwd.clone(),
+            current_date: turn_context.current_date.clone(),
+            timezone: turn_context.timezone.clone(),
+            app_server_client_name: turn_context.app_server_client_name.clone(),
+            developer_instructions: turn_context.developer_instructions.clone(),
+            mode: turn_context.mode,
+            collaboration_mode_developer_instructions: turn_context
+                .collaboration_mode_developer_instructions
+                .clone(),
+            multi_agent_version,
+            multi_agent_version_is_task_override: turn_context.multi_agent_version_is_task_override,
+            personality: turn_context.personality,
+            network: turn_context.network.clone(),
+            windows_sandbox_level: turn_context.windows_sandbox_level,
+            available_models,
+            unified_exec_shell_mode: turn_context.unified_exec_shell_mode.clone(),
+            final_output_json_schema: turn_context.final_output_json_schema.clone(),
+            dynamic_tools: turn_context.dynamic_tools.clone(),
+            turn_metadata_state: Arc::clone(&turn_context.turn_metadata_state),
+            extension_data: Arc::clone(&turn_context.extension_data),
+            turn_timing_state: Arc::clone(&turn_context.turn_timing_state),
+            terminal_error: Arc::clone(&turn_context.terminal_error),
+            server_model_warning_emitted: AtomicBool::new(
+                turn_context
+                    .server_model_warning_emitted
+                    .load(Ordering::Relaxed),
+            ),
+            model_verification_emitted: AtomicBool::new(
+                turn_context
+                    .model_verification_emitted
+                    .load(Ordering::Relaxed),
+            ),
+        })
+    }
+
     pub(crate) async fn new_startup_prewarm_turn_with_sub_id(
         &self,
         sub_id: String,
@@ -903,5 +1244,22 @@ impl Session {
     async fn default_turn_configuration(&self) -> SessionConfiguration {
         let state = self.state.lock().await;
         state.session_configuration.clone()
+    }
+}
+
+#[cfg(test)]
+mod managed_turn_context_tests {
+    use super::*;
+
+    #[test]
+    fn managed_context_defers_multi_agent_resolution_until_admission() {
+        assert_eq!(
+            turn_multi_agent_runtime_for_new_context(/*managed_turn_auth*/ true),
+            TurnMultiAgentRuntime::Preview
+        );
+        assert_eq!(
+            turn_multi_agent_runtime_for_new_context(/*managed_turn_auth*/ false),
+            TurnMultiAgentRuntime::ResolveAndStore
+        );
     }
 }

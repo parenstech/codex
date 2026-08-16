@@ -75,6 +75,10 @@ impl SessionTask for UserShellCommandTask {
         "session_task.user_shell"
     }
 
+    fn uses_model_auth(&self) -> bool {
+        false
+    }
+
     async fn run(
         self: Arc<Self>,
         session: Arc<Session>,

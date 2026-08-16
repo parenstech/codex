@@ -1149,8 +1149,13 @@ async fn list_apps_force_refetch_preserves_previous_cache_on_failure() -> Result
         plugin_display_names: Vec::new(),
     }];
     let tools = vec![connector_tool("beta", "Beta App")?];
-    let (server_url, server_handle) =
-        start_apps_server_with_delays(connectors, tools, Duration::ZERO, Duration::ZERO).await?;
+    let (server_url, server_handle, server_control) = start_apps_server_with_delays_and_control(
+        connectors,
+        tools,
+        Duration::ZERO,
+        Duration::ZERO,
+    )
+    .await?;
 
     let codex_home = TempDir::new()?;
     write_connectors_config(codex_home.path(), &server_url)?;
@@ -1185,14 +1190,7 @@ async fn list_apps_force_refetch_preserves_previous_cache_on_failure() -> Result
     assert_eq!(initial_data.len(), 1);
     assert!(initial_data.iter().all(|app| app.is_accessible));
 
-    write_chatgpt_auth(
-        codex_home.path(),
-        ChatGptAuthFixture::new("chatgpt-token-invalid")
-            .account_id("account-123")
-            .chatgpt_user_id("user-123")
-            .chatgpt_account_id("account-123"),
-        AuthCredentialsStoreMode::File,
-    )?;
+    server_control.set_directory_response(json!({ "apps": "invalid" }));
 
     let refetch_request = mcp
         .send_apps_list_request(AppsListParams {
@@ -1543,12 +1541,16 @@ struct AppsServerControl {
 }
 
 impl AppsServerControl {
-    fn set_connectors(&self, connectors: Vec<AppInfo>) {
+    fn set_directory_response(&self, response: serde_json::Value) {
         let mut response_guard = self
             .response
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *response_guard = json!({ "apps": connectors, "next_token": null });
+        *response_guard = response;
+    }
+
+    fn set_connectors(&self, connectors: Vec<AppInfo>) {
+        self.set_directory_response(json!({ "apps": connectors, "next_token": null }));
     }
 
     fn set_tools(&self, tools: Vec<Tool>) {
