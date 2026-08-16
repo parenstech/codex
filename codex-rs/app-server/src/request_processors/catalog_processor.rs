@@ -15,6 +15,12 @@ pub(crate) struct CatalogRequestProcessor {
 
 const SKILLS_LIST_CWD_CONCURRENCY: usize = 5;
 
+#[derive(Clone, Copy)]
+enum WorkspacePluginAccess {
+    AccountScoped,
+    Disabled,
+}
+
 fn skills_to_info(
     skills: &[codex_core::skills::SkillMetadata],
     disabled_paths: &HashSet<AbsolutePathBuf>,
@@ -124,7 +130,16 @@ impl CatalogRequestProcessor {
         &self,
         params: SkillsListParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.skills_list_response(params)
+        self.skills_list_response(params, WorkspacePluginAccess::AccountScoped)
+            .await
+            .map(|response| Some(response.into()))
+    }
+
+    pub(crate) async fn skills_list_account_neutral(
+        &self,
+        params: SkillsListParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        self.skills_list_response(params, WorkspacePluginAccess::Disabled)
             .await
             .map(|response| Some(response.into()))
     }
@@ -133,7 +148,16 @@ impl CatalogRequestProcessor {
         &self,
         params: HooksListParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.hooks_list_response(params)
+        self.hooks_list_response(params, WorkspacePluginAccess::AccountScoped)
+            .await
+            .map(|response| Some(response.into()))
+    }
+
+    pub(crate) async fn hooks_list_account_neutral(
+        &self,
+        params: HooksListParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        self.hooks_list_response(params, WorkspacePluginAccess::Disabled)
             .await
             .map(|response| Some(response.into()))
     }
@@ -474,6 +498,7 @@ impl CatalogRequestProcessor {
     async fn skills_list_response(
         &self,
         params: SkillsListParams,
+        workspace_plugin_access: WorkspacePluginAccess,
     ) -> Result<SkillsListResponse, JSONRPCErrorError> {
         let SkillsListParams { cwds, force_reload } = params;
         let cwds = if cwds.is_empty() {
@@ -483,14 +508,14 @@ impl CatalogRequestProcessor {
         };
 
         let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        let workspace_codex_plugins_enabled =
-            if codex_core::turn_auth::managed_turn_auth_configured() {
-                false
-            } else {
+        let workspace_codex_plugins_enabled = match workspace_plugin_access {
+            WorkspacePluginAccess::AccountScoped => {
                 let auth = self.auth_manager.auth().await;
                 self.workspace_codex_plugins_enabled(&config, auth.as_ref())
                     .await
-            };
+            }
+            WorkspacePluginAccess::Disabled => false,
+        };
         let skills_service = self.thread_manager.skills_service();
         let plugins_manager = self.thread_manager.plugins_manager();
         if force_reload
@@ -607,6 +632,7 @@ impl CatalogRequestProcessor {
     async fn hooks_list_response(
         &self,
         params: HooksListParams,
+        workspace_plugin_access: WorkspacePluginAccess,
     ) -> Result<HooksListResponse, JSONRPCErrorError> {
         let HooksListParams { cwds } = params;
         let cwds = if cwds.is_empty() {
@@ -615,11 +641,9 @@ impl CatalogRequestProcessor {
             cwds
         };
 
-        let managed_turn_auth = codex_core::turn_auth::managed_turn_auth_configured();
-        let auth = if managed_turn_auth {
-            None
-        } else {
-            self.auth_manager.auth().await
+        let auth = match workspace_plugin_access {
+            WorkspacePluginAccess::AccountScoped => self.auth_manager.auth().await,
+            WorkspacePluginAccess::Disabled => None,
         };
         let plugins_manager = self.thread_manager.plugins_manager();
         let mut data = Vec::new();
@@ -648,11 +672,12 @@ impl CatalogRequestProcessor {
                     continue;
                 }
             };
-            let workspace_codex_plugins_enabled = if managed_turn_auth {
-                false
-            } else {
-                self.workspace_codex_plugins_enabled(&config, auth.as_ref())
-                    .await
+            let workspace_codex_plugins_enabled = match workspace_plugin_access {
+                WorkspacePluginAccess::AccountScoped => {
+                    self.workspace_codex_plugins_enabled(&config, auth.as_ref())
+                        .await
+                }
+                WorkspacePluginAccess::Disabled => false,
             };
             let plugins_enabled =
                 config.features.enabled(Feature::Plugins) && workspace_codex_plugins_enabled;

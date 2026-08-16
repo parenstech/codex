@@ -15,10 +15,12 @@ use codex_app_server_protocol::ExperimentalFeatureEnablementSetResponse;
 use codex_app_server_protocol::MergeStrategy;
 use codex_app_server_protocol::PluginListParams;
 use codex_app_server_protocol::PluginListResponse;
+use codex_app_server_protocol::SkillMetadata;
 use codex_app_server_protocol::SkillScope;
 use codex_app_server_protocol::SkillsChangedNotification;
 use codex_app_server_protocol::SkillsExtraRootsSetParams;
 use codex_app_server_protocol::SkillsExtraRootsSetResponse;
+use codex_app_server_protocol::SkillsListEntry;
 use codex_app_server_protocol::SkillsListParams;
 use codex_app_server_protocol::SkillsListResponse;
 use codex_app_server_protocol::ThreadStartParams;
@@ -150,6 +152,96 @@ fn write_cached_local_curated_plugin_with_skill(codex_home: &std::path::Path) ->
         skill_dir.join("SKILL.md"),
         "---\nname: meeting-prep\ndescription: Prepare for meetings\n---\n\n# Body\n",
     )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn skills_list_stays_local_with_managed_turn_auth() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let accounts_home = TempDir::new()?;
+    let cwd = TempDir::new()?;
+    let server = MockServer::start().await;
+    let skill_name = "managed-local-skill";
+    write_skill(&codex_home, skill_name)?;
+    write_plugin_with_skill(cwd.path(), "demo-plugin", "plugin-skill")?;
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        format!(
+            r#"chatgpt_base_url = "{}/backend-api"
+
+[features]
+plugins = true
+
+[skills.bundled]
+enabled = false
+"#,
+            server.uri()
+        ),
+    )?;
+    write_chatgpt_auth(
+        codex_home.path(),
+        ChatGptAuthFixture::new("chatgpt-token")
+            .account_id("account-123")
+            .chatgpt_user_id("user-123")
+            .chatgpt_account_id("account-123")
+            .plan_type("team"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    let missing_broker = accounts_home.path().join("broker-must-not-run");
+    let missing_broker = missing_broker.to_string_lossy().into_owned();
+    let accounts_home_path = accounts_home.path().to_string_lossy().into_owned();
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .without_managed_config()
+        .with_env_overrides(&[
+            ("CODEX_TURN_AUTH_BROKER", Some(missing_broker.as_str())),
+            ("CODEX_ACCOUNTS_HOME", Some(accounts_home_path.as_str())),
+        ])
+        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
+        .await?;
+    let request_id = mcp
+        .send_skills_list_request(SkillsListParams {
+            cwds: vec![cwd.path().to_path_buf()],
+            force_reload: true,
+        })
+        .await?;
+    let SkillsListResponse { data } =
+        timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
+    let skill_path = AbsolutePathBuf::from_absolute_path(std::fs::canonicalize(
+        codex_home
+            .path()
+            .join("skills")
+            .join(skill_name)
+            .join("SKILL.md"),
+    )?)?;
+
+    assert_eq!(
+        data,
+        vec![SkillsListEntry {
+            cwd: cwd.path().to_path_buf(),
+            skills: vec![SkillMetadata {
+                name: skill_name.to_string(),
+                description: format!("{skill_name} description"),
+                short_description: None,
+                interface: None,
+                dependencies: None,
+                path: skill_path,
+                scope: SkillScope::User,
+                enabled: true,
+            }],
+            errors: Vec::new(),
+        }]
+    );
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .expect("wiremock request log")
+            .len(),
+        0
+    );
     Ok(())
 }
 

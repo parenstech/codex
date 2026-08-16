@@ -942,14 +942,28 @@ impl MessageProcessor {
                     .await;
                 return Ok(());
             }
-            ManagedPreAdmissionRpcPolicy::BundledModels => {
-                let ClientRequest::ModelList { params, .. } = codex_request else {
-                    unreachable!("only model/list uses the bundled-model policy");
+            ManagedPreAdmissionRpcPolicy::AccountNeutralCatalog
+            | ManagedPreAdmissionRpcPolicy::BundledModels => {
+                let result = match codex_request {
+                    ClientRequest::SkillsList { params, .. } => {
+                        self.catalog_processor
+                            .skills_list_account_neutral(params)
+                            .await
+                    }
+                    ClientRequest::HooksList { params, .. } => {
+                        self.catalog_processor
+                            .hooks_list_account_neutral(params)
+                            .await
+                    }
+                    ClientRequest::ModelList { params, .. } => {
+                        self.catalog_processor
+                            .model_list_account_neutral(params)
+                            .await
+                    }
+                    _ => unreachable!(
+                        "only local skills, local hooks, and bundled models use account-neutral catalog policies"
+                    ),
                 };
-                let result = self
-                    .catalog_processor
-                    .model_list_account_neutral(params)
-                    .await;
                 match result {
                     Ok(Some(response)) => {
                         self.outgoing
@@ -1586,6 +1600,7 @@ impl MessageProcessor {
 enum ManagedPreAdmissionRpcPolicy {
     Normal,
     AccountNeutralEmpty,
+    AccountNeutralCatalog,
     BundledModels,
     Deferred,
 }
@@ -1605,6 +1620,7 @@ fn managed_pre_admission_rpc_policy(
         | "plugin/search"
         | "plugin/installed"
         | "mcpServerStatus/list" => ManagedPreAdmissionRpcPolicy::AccountNeutralEmpty,
+        "skills/list" | "hooks/list" => ManagedPreAdmissionRpcPolicy::AccountNeutralCatalog,
         "model/list" => ManagedPreAdmissionRpcPolicy::BundledModels,
         "config/mcpServer/reload"
         | "account/login/start"
@@ -1616,8 +1632,6 @@ fn managed_pre_admission_rpc_policy(
         | "account/workspaceMessages/read"
         | "account/sendAddCreditsNudgeEmail"
         | "account/chatgptAuthTokens/refresh"
-        | "skills/list"
-        | "hooks/list"
         | "feedback/upload"
         | "thread/realtime/start" => ManagedPreAdmissionRpcPolicy::Deferred,
         _ if method.starts_with("app/")
@@ -1773,6 +1787,13 @@ mod speculative_startup_tests {
             managed_pre_admission_rpc_policy(true, "model/list"),
             ManagedPreAdmissionRpcPolicy::BundledModels
         );
+        for method in ["skills/list", "hooks/list"] {
+            assert_eq!(
+                managed_pre_admission_rpc_policy(true, method),
+                ManagedPreAdmissionRpcPolicy::AccountNeutralCatalog,
+                "{method} must reach its account-neutral local processor"
+            );
+        }
         for method in [
             "plugin/install",
             "plugin/read",
@@ -1789,8 +1810,6 @@ mod speculative_startup_tests {
             "account/workspaceMessages/read",
             "account/sendAddCreditsNudgeEmail",
             "account/chatgptAuthTokens/refresh",
-            "skills/list",
-            "hooks/list",
             "feedback/upload",
             "thread/realtime/start",
             "externalAgentConfig/import",

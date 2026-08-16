@@ -1,10 +1,12 @@
 use std::time::Duration;
 
 use anyhow::Result;
+use app_test_support::ChatGptAuthFixture;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::create_final_assistant_message_sse_response;
 use app_test_support::create_mock_responses_server_sequence_unchecked;
+use app_test_support::write_chatgpt_auth;
 use codex_app_server_protocol::ConfigBatchWriteParams;
 use codex_app_server_protocol::ConfigEdit;
 use codex_app_server_protocol::HookEventName;
@@ -21,6 +23,7 @@ use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::UserInput as V2UserInput;
+use codex_config::types::AuthCredentialsStoreMode;
 use codex_core::config::set_project_trust_level;
 use codex_protocol::config_types::TrustLevel;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -30,6 +33,7 @@ use pretty_assertions::assert_eq;
 use serde::Serialize;
 use tempfile::TempDir;
 use tokio::time::timeout;
+use wiremock::MockServer;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -85,6 +89,45 @@ additionalContextLimit = 4096
 "#,
     )?;
     Ok(())
+}
+
+fn expected_user_hook_entry(
+    codex_home: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<HooksListEntry> {
+    let config_path = AbsolutePathBuf::from_absolute_path(std::fs::canonicalize(
+        codex_home.join("config.toml"),
+    )?)?;
+    Ok(HooksListEntry {
+        cwd: cwd.to_path_buf(),
+        hooks: vec![HookMetadata {
+            key: format!("{}:pre_tool_use:0:0", config_path.as_path().display()),
+            event_name: HookEventName::PreToolUse,
+            handler_type: HookHandlerType::Command,
+            matcher: Some("Bash".to_string()),
+            command: Some("python3 /tmp/listed-hook.py".to_string()),
+            timeout_sec: 5,
+            status_message: Some("running listed hook".to_string()),
+            additional_context_limit: Some(4_096),
+            source_path: config_path,
+            source: HookSource::User,
+            plugin_id: None,
+            display_order: 0,
+            enabled: true,
+            is_managed: false,
+            current_hash: command_hook_hash(
+                "pre_tool_use",
+                Some("Bash"),
+                "python3 /tmp/listed-hook.py",
+                /*timeout_sec*/ 5,
+                Some("running listed hook"),
+                /*additional_context_limit*/ Some(4_096),
+            ),
+            trust_status: HookTrustStatus::Untrusted,
+        }],
+        warnings: Vec::new(),
+        errors: Vec::new(),
+    })
 }
 
 fn write_plugin_hook_config(codex_home: &std::path::Path, hooks_json: &str) -> Result<()> {
@@ -150,41 +193,71 @@ async fn hooks_list_shows_discovered_hook() -> Result<()> {
         .await?;
     let HooksListResponse { data } =
         timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
-    let config_path = AbsolutePathBuf::from_absolute_path(std::fs::canonicalize(
-        codex_home.path().join("config.toml"),
-    )?)?;
     assert_eq!(
         data,
-        vec![HooksListEntry {
-            cwd: cwd.path().to_path_buf(),
-            hooks: vec![HookMetadata {
-                key: format!("{}:pre_tool_use:0:0", config_path.as_path().display()),
-                event_name: HookEventName::PreToolUse,
-                handler_type: HookHandlerType::Command,
-                matcher: Some("Bash".to_string()),
-                command: Some("python3 /tmp/listed-hook.py".to_string()),
-                timeout_sec: 5,
-                status_message: Some("running listed hook".to_string()),
-                additional_context_limit: Some(4_096),
-                source_path: config_path,
-                source: HookSource::User,
-                plugin_id: None,
-                display_order: 0,
-                enabled: true,
-                is_managed: false,
-                current_hash: command_hook_hash(
-                    "pre_tool_use",
-                    Some("Bash"),
-                    "python3 /tmp/listed-hook.py",
-                    /*timeout_sec*/ 5,
-                    Some("running listed hook"),
-                    /*additional_context_limit*/ Some(4_096),
-                ),
-                trust_status: HookTrustStatus::Untrusted,
-            }],
-            warnings: Vec::new(),
-            errors: Vec::new(),
-        }]
+        vec![expected_user_hook_entry(codex_home.path(), cwd.path())?]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hooks_list_stays_local_with_managed_turn_auth() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let accounts_home = TempDir::new()?;
+    let cwd = TempDir::new()?;
+    let server = MockServer::start().await;
+    write_user_hook_config(codex_home.path())?;
+    let config_path = codex_home.path().join("config.toml");
+    let config = std::fs::read_to_string(&config_path)?;
+    std::fs::write(
+        &config_path,
+        format!(
+            "chatgpt_base_url = \"{}/backend-api/\"\n{config}",
+            server.uri()
+        ),
+    )?;
+    write_chatgpt_auth(
+        codex_home.path(),
+        ChatGptAuthFixture::new("chatgpt-token")
+            .account_id("account-123")
+            .chatgpt_user_id("user-123")
+            .chatgpt_account_id("account-123")
+            .plan_type("team"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    let missing_broker = accounts_home.path().join("broker-must-not-run");
+    let missing_broker = missing_broker.to_string_lossy().into_owned();
+    let accounts_home_path = accounts_home.path().to_string_lossy().into_owned();
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .without_managed_config()
+        .with_env_overrides(&[
+            ("CODEX_TURN_AUTH_BROKER", Some(missing_broker.as_str())),
+            ("CODEX_ACCOUNTS_HOME", Some(accounts_home_path.as_str())),
+        ])
+        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
+        .await?;
+    let request_id = mcp
+        .send_hooks_list_request(HooksListParams {
+            cwds: vec![cwd.path().to_path_buf()],
+        })
+        .await?;
+    let HooksListResponse { data } =
+        timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
+
+    assert_eq!(
+        data,
+        vec![expected_user_hook_entry(codex_home.path(), cwd.path())?]
+    );
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .expect("wiremock request log")
+            .len(),
+        0
     );
     Ok(())
 }
